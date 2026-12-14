@@ -8,7 +8,7 @@ import { fileURLToPath } from "node:url";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const COLLECTOR_PATH = path.join(__dirname, "collector.js");
-const FINGERPRINT_GO_PATH = path.join(__dirname, "..", "fingerprint", "fingerprint.go");
+const FINGERPRINT_GO_PATH = path.join(__dirname, "..", "..", "fingerprint", "fingerprint.go");
 
 const source = fs.readFileSync(COLLECTOR_PATH, "utf8");
 

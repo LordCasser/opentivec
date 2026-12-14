@@ -2,10 +2,14 @@ package opentivec
 
 import (
 	"context"
+	"errors"
 	"time"
 
 	"github.com/yaklang/opentivec/fingerprint"
 )
+
+// ErrRecoveryCapacity reports that all probation slots for a device are occupied.
+var ErrRecoveryCapacity = errors.New("opentivec: recovery probation capacity reached")
 
 // Store abstracts all persistent state for entity bans, co-occurrence links,
 // device fingerprints, twin-device probation, and busy-egress tracking.
@@ -43,22 +47,31 @@ type Store interface {
 	Linked(ctx context.Context, owner string, ids []Identifier, spreads map[string][]string, now time.Time) ([]Identifier, error)
 
 	// StoreFingerprint saves a device's feature map and network observation (/24 or /48).
+	// When tokenDigest belongs to an active recovery-probation credential on deviceDigest,
+	// the observation is isolated to that credential so the device's confirmed baseline fingerprint
+	// is not overwritten until probation completes without conflict.
 	// matcher is used to detect fingerprint churn (nil defaults to fingerprint.DefaultBrowserProfile()).
 	// Returns the 24-hour churn count (how many times similarity dropped below churn threshold).
-	StoreFingerprint(ctx context.Context, owner, deviceDigest, deviceID string, features fingerprint.Features, network string, matcher fingerprint.Matcher, now time.Time) (churn int, err error)
+	StoreFingerprint(ctx context.Context, owner, deviceDigest, deviceID, tokenDigest string, features fingerprint.Features, network string, matcher fingerprint.Matcher, now time.Time) (churn int, err error)
 
 	// RecoverFingerprint searches accountDevices and recent devices on network (last 7 days)
-	// for a unique match against features using matcher (nil defaults to fingerprint.DefaultBrowserProfile()).
-	// Returns zero RecoverMatch if none or ambiguous (>1 match).
+	// for a unique match against confirmed baseline features using matcher
+	// (nil defaults to fingerprint.DefaultBrowserProfile()).
+	// Returns zero RecoverMatch if none or ambiguous (>1 match), or the matched device and its
+	// baseline Candidate features on unique match.
 	RecoverFingerprint(ctx context.Context, owner string, features fingerprint.Features, network string, accountDevices []string, matcher fingerprint.Matcher, now time.Time) (RecoverMatch, error)
 
-	// MarkRecovered places a recovered device identity on 7-day twin probation with its newly issued token timestamp.
-	MarkRecovered(ctx context.Context, owner, deviceDigest string, issued time.Time) error
+	// MarkRecovered registers a credential before issuance. A clean credential graduates
+	// after 7 days. A conflict persists through the credential's last valid Unix second.
+	// Repeating a registration is idempotent. A full device returns ErrRecoveryCapacity.
+	MarkRecovered(ctx context.Context, owner, deviceDigest, tokenDigest string, issued, expiresAt time.Time) error
 
-	// CheckTwin reports whether a token issued at issued is a twin copy handed out by recovery
-	// while the original browser still holds an older token. An older token marks the device as twinned
-	// and returns false; the recovered copy then returns true.
-	CheckTwin(ctx context.Context, owner, deviceDigest string, issued time.Time, now time.Time) (bool, error)
+	// CheckTwin reports whether the credential instance (tokenDigest, issued) on deviceDigest
+	// conflicts with an older established credential or a contending recovery credential.
+	// An older established credential (or an earlier active probation credential) marks newer
+	// probation credentials as twinned and returns false for itself; conflicted probation
+	// credentials then return true.
+	CheckTwin(ctx context.Context, owner, deviceDigest, tokenDigest string, issued time.Time, now time.Time) (bool, error)
 
 	// RecordEgressDevice records an established device using ipDigest under owner within window.
 	// When distinct devices reach threshold, marks the IP as a busy egress for window and returns true.
@@ -66,4 +79,18 @@ type Store interface {
 
 	// IsBusyEgress reports whether ipDigest is currently flagged as a busy egress under owner.
 	IsBusyEgress(ctx context.Context, owner, ipDigest string, now time.Time) (bool, error)
+}
+
+// ProbationFingerprintStore is an optional extension implemented by Stores that report
+// whether a stored fingerprint observation fell within an active recovery-probation window.
+// Both store/memory and store/redis implement this interface with zero extra I/O.
+type ProbationFingerprintStore interface {
+	StoreFingerprintWithStatus(
+		ctx context.Context,
+		owner, deviceDigest, deviceID, tokenDigest string,
+		features fingerprint.Features,
+		network string,
+		matcher fingerprint.Matcher,
+		now time.Time,
+	) (churn int, probation bool, err error)
 }

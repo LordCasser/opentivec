@@ -4,13 +4,11 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
-	"io"
-	"mime"
 	"net/http"
-	"strings"
 
 	"github.com/yaklang/opentivec"
-	"github.com/yaklang/opentivec/web"
+	"github.com/yaklang/opentivec/collect"
+	collectweb "github.com/yaklang/opentivec/collect/web"
 )
 
 const (
@@ -19,7 +17,7 @@ const (
 	// DefaultReportPath is the default URL path accepting fingerprint and signal reports.
 	DefaultReportPath = "/otv/report"
 
-	maxReportBytes = 16 << 10
+	maxReportBytes = collect.MaxReportBytes
 )
 
 type decisionContextKey struct{}
@@ -80,7 +78,7 @@ func (h *Handler) Middleware(next http.Handler) http.Handler {
 
 // ScriptHandler serves the embedded collector.js with the configured ReportPath substituted.
 func (h *Handler) ScriptHandler() http.HandlerFunc {
-	body := bytes.ReplaceAll(web.CollectorJS, []byte(web.ReportEndpointPlaceholder), []byte(h.reportPath()))
+	body := bytes.ReplaceAll(collectweb.CollectorJS, []byte(collectweb.ReportEndpointPlaceholder), []byte(h.reportPath()))
 	return func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodGet && r.Method != http.MethodHead {
 			w.WriteHeader(http.StatusMethodNotAllowed)
@@ -96,54 +94,25 @@ func (h *Handler) ScriptHandler() http.HandlerFunc {
 	}
 }
 
-type reportPayload struct {
-	Type    string            `json:"type"`
-	Data    map[string]string `json:"data"`
-	F       string            `json:"f"`
-	Restore string            `json:"restore"`
-	Action  string            `json:"action"`
-}
-
-// ReportHandler processes JSON POST reports from the browser collector:
+// ReportHandler processes JSON POST reports from the browser collector using collect.ParseReport:
 //   - type "finger": ensures device identity, records fingerprint features, returns {"d": token}
 //   - type "abnormal": validates and dispatches anti-fingerprint signal, returns 204
 func (h *Handler) ReportHandler() http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		if r.Method != http.MethodPost {
-			w.WriteHeader(http.StatusMethodNotAllowed)
-			return
-		}
-		if !isJSONContentType(r.Header.Get("Content-Type")) {
-			w.WriteHeader(http.StatusUnsupportedMediaType)
-			return
-		}
-
-		body, err := io.ReadAll(io.LimitReader(r.Body, maxReportBytes+1))
+		rep, status, err := collect.ParseReport(
+			r,
+			h.Engine.FingerprintProfile(),
+			h.Engine.FingerprintScope(r),
+			h.Engine.AllowedSignals(),
+		)
 		if err != nil {
-			w.WriteHeader(http.StatusBadRequest)
-			return
-		}
-		if len(body) > maxReportBytes {
-			w.WriteHeader(http.StatusRequestEntityTooLarge)
+			w.WriteHeader(status)
 			return
 		}
 
-		var payload reportPayload
-		if err := json.Unmarshal(body, &payload); err != nil {
-			w.WriteHeader(http.StatusBadRequest)
-			return
-		}
-
-		switch payload.Type {
-		case "finger":
-			rawFeatures := fieldOrData(payload.F, payload.Data, "f")
-			restore := fieldOrData(payload.Restore, payload.Data, "restore")
-
-			features := h.Engine.ParseFingerprint(rawFeatures, r)
-			token, deviceID := h.Engine.EnsureDevice(w, r, restore, features)
-			if deviceID != "" && len(features) > 0 {
-				_, _ = h.Engine.RecordFingerprint(r.Context(), r, deviceID, features)
-			}
+		switch rep.Type {
+		case collect.ReportTypeFinger:
+			token, _, _, _, _ := h.Engine.ProcessFingerReport(w, r, rep.RestoreToken, rep.Features)
 			if !h.Engine.LocalCopyEnabled() {
 				token = ""
 			}
@@ -153,22 +122,8 @@ func (h *Handler) ReportHandler() http.HandlerFunc {
 			w.WriteHeader(http.StatusOK)
 			_ = json.NewEncoder(w).Encode(map[string]string{"d": token})
 
-		case "abnormal":
-			action := fieldOrData(payload.Action, payload.Data, "action")
-			var detail map[string]string
-			if len(payload.Data) > 0 {
-				detail = make(map[string]string, len(payload.Data))
-				for k, v := range payload.Data {
-					if k == "action" {
-						continue
-					}
-					detail[k] = v
-				}
-				if len(detail) == 0 {
-					detail = nil
-				}
-			}
-			if !h.Engine.ReportSignal(r.Context(), r, action, detail) {
+		case collect.ReportTypeAbnormal:
+			if !h.Engine.ReportSignal(r.Context(), r, rep.Action, rep.Detail) {
 				w.WriteHeader(http.StatusBadRequest)
 				return
 			}
@@ -198,22 +153,4 @@ func defaultBlock(w http.ResponseWriter) {
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
 	w.WriteHeader(http.StatusForbidden)
 	_, _ = w.Write([]byte(`{"error":"forbidden"}`))
-}
-
-func isJSONContentType(ct string) bool {
-	if ct == "" {
-		return false
-	}
-	mediaType, _, err := mime.ParseMediaType(ct)
-	if err != nil {
-		return false
-	}
-	return strings.EqualFold(mediaType, "application/json")
-}
-
-func fieldOrData(top string, data map[string]string, key string) string {
-	if v := data[key]; v != "" {
-		return v
-	}
-	return top
 }

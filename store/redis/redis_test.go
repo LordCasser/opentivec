@@ -310,13 +310,13 @@ func TestFingerprintStoreChurnRecoverAndConflict(t *testing.T) {
 	owner := "t:1"
 
 	f1 := makeFeatures("machine-a")
-	churn, err := s.StoreFingerprint(ctx, owner, "dig-a", "id-a", f1, "1.2.3.0", nil, now)
+	churn, err := s.StoreFingerprint(ctx, owner, "dig-a", "id-a", "tok-a", f1, "1.2.3.0", nil, now)
 	if err != nil || churn != 0 {
 		t.Fatalf("initial StoreFingerprint: churn=%d, err=%v", churn, err)
 	}
 
 	match, err := s.RecoverFingerprint(ctx, owner, f1, "1.2.3.0", nil, nil, now.Add(time.Hour))
-	if err != nil || match.ID != "id-a" || match.Device != "dig-a" || match.Account {
+	if err != nil || match.ID != "id-a" || match.Device != "dig-a" || match.Account || len(match.Candidate) != len(f1) {
 		t.Fatalf("expected network recovery match, got %+v, err=%v", match, err)
 	}
 
@@ -326,7 +326,7 @@ func TestFingerprintStoreChurnRecoverAndConflict(t *testing.T) {
 	}
 
 	// Conflict abort when >1 distinct device IDs match.
-	_, err = s.StoreFingerprint(ctx, owner, "dig-b", "id-b", f1, "1.2.3.0", nil, now.Add(2*time.Hour))
+	_, err = s.StoreFingerprint(ctx, owner, "dig-b", "id-b", "tok-b", f1, "1.2.3.0", nil, now.Add(2*time.Hour))
 	if err != nil {
 		t.Fatalf("StoreFingerprint b: %v", err)
 	}
@@ -337,11 +337,11 @@ func TestFingerprintStoreChurnRecoverAndConflict(t *testing.T) {
 
 	// Churn detection.
 	fOther := makeFeatures("completely-different")
-	churn, err = s.StoreFingerprint(ctx, owner, "dig-a", "id-a", fOther, "1.2.3.0", nil, now.Add(4*time.Hour))
+	churn, err = s.StoreFingerprint(ctx, owner, "dig-a", "id-a", "tok-a", fOther, "1.2.3.0", nil, now.Add(4*time.Hour))
 	if err != nil || churn != 1 {
 		t.Fatalf("expected churn=1, got %d, err=%v", churn, err)
 	}
-	churn, err = s.StoreFingerprint(ctx, owner, "dig-a", "id-a", f1, "1.2.3.0", nil, now.Add(5*time.Hour))
+	churn, err = s.StoreFingerprint(ctx, owner, "dig-a", "id-a", "tok-a", f1, "1.2.3.0", nil, now.Add(5*time.Hour))
 	if err != nil || churn != 2 {
 		t.Fatalf("expected churn=2, got %d, err=%v", churn, err)
 	}
@@ -421,7 +421,7 @@ func TestFingerprintCustomProfile(t *testing.T) {
 		"screen": "1179x2556",
 		"lang":   "zh-CN",
 	}
-	churn, err := s.StoreFingerprint(ctx, owner, "dig-m1", "id-m1", f1, "10.0.1.0", mobileProfile, now)
+	churn, err := s.StoreFingerprint(ctx, owner, "dig-m1", "id-m1", "tok-m1", f1, "10.0.1.0", mobileProfile, now)
 	if err != nil || churn != 0 {
 		t.Fatalf("initial StoreFingerprint: churn=%d, err=%v", churn, err)
 	}
@@ -457,7 +457,7 @@ func TestFingerprintCustomProfile(t *testing.T) {
 	}
 
 	// Minor change does not trigger churn.
-	churn, err = s.StoreFingerprint(ctx, owner, "dig-m1", "id-m1", fMinor, "10.0.1.0", mobileProfile, now.Add(4*time.Minute))
+	churn, err = s.StoreFingerprint(ctx, owner, "dig-m1", "id-m1", "tok-m1", fMinor, "10.0.1.0", mobileProfile, now.Add(4*time.Minute))
 	if err != nil || churn != 0 {
 		t.Fatalf("expected churn=0 for minor change, got %d, err=%v", churn, err)
 	}
@@ -469,41 +469,125 @@ func TestFingerprintCustomProfile(t *testing.T) {
 		"screen": "1080x2400",
 		"lang":   "en-US",
 	}
-	churn, err = s.StoreFingerprint(ctx, owner, "dig-m1", "id-m1", fChurn, "10.0.1.0", mobileProfile, now.Add(5*time.Minute))
+	churn, err = s.StoreFingerprint(ctx, owner, "dig-m1", "id-m1", "tok-m1", fChurn, "10.0.1.0", mobileProfile, now.Add(5*time.Minute))
 	if err != nil || churn != 1 {
 		t.Fatalf("expected churn=1 under mobile profile, got %d, err=%v", churn, err)
 	}
 }
 
+func TestCredentialTableIsSeparateFromDeviceOnlyRecovery(t *testing.T) {
+	s, mr := newTestStore(t, redis.WithPrefix("test:"))
+	now := time.Unix(1_800_000_000, 0)
+	const oldKey = "test:dev:rec:site:device"
+	mr.HSet(oldKey, "at", "1799999000", "twin", "1")
+	if err := s.MarkRecovered(t.Context(), "site", "device", "new", now, now.Add(opentivec.DefaultDeviceLifetime)); err != nil {
+		t.Fatal(err)
+	}
+	if mr.HGet(oldKey, "at") != "1799999000" || mr.HGet(oldKey, "new") != "" {
+		t.Fatal("credential registration modified the device-only recovery hash")
+	}
+}
+
 func TestTwinProbation(t *testing.T) {
-	ctx := context.Background()
+	ctx := t.Context()
 	s, mr := newTestStore(t)
 	tOrig := time.Date(2026, 12, 10, 10, 0, 0, 0, time.UTC)
 	tRec := time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC)
 
-	if err := s.MarkRecovered(ctx, "a.com", "dev1", tRec); err != nil {
+	expires := tRec.Add(12 * 24 * time.Hour)
+	if err := s.MarkRecovered(ctx, "a.com", "dev1", "tok-rec", tRec, expires); err != nil {
 		t.Fatalf("MarkRecovered: %v", err)
 	}
 
-	twin, err := s.CheckTwin(ctx, "a.com", "dev1", tRec, tRec.Add(time.Minute))
+	twin, err := s.CheckTwin(ctx, "a.com", "dev1", "tok-rec", tRec, tRec.Add(time.Minute))
 	if err != nil || twin {
 		t.Fatalf("expected twin=false before original appears, got %v, err=%v", twin, err)
 	}
 
-	twin, err = s.CheckTwin(ctx, "a.com", "dev1", tOrig, tRec.Add(2*time.Minute))
+	twin, err = s.CheckTwin(ctx, "a.com", "dev1", "tok-orig", tOrig, tRec.Add(2*time.Minute))
 	if err != nil || twin {
 		t.Fatalf("expected twin=false for original browser, got %v, err=%v", twin, err)
 	}
 
-	twin, err = s.CheckTwin(ctx, "a.com", "dev1", tRec, tRec.Add(3*time.Minute))
+	twin, err = s.CheckTwin(ctx, "a.com", "dev1", "tok-rec", tRec, tRec.Add(3*time.Minute))
 	if err != nil || !twin {
 		t.Fatalf("expected twin=true for recovered copy, got %v, err=%v", twin, err)
 	}
 
-	mr.FastForward(8 * 24 * time.Hour)
-	twin, err = s.CheckTwin(ctx, "a.com", "dev1", tRec, tRec.Add(8*24*time.Hour))
-	if err != nil || twin {
-		t.Fatalf("expected twin=false after 7d probation, got %v, err=%v", twin, err)
+	if err := s.MarkRecovered(ctx, "a.com", "dev1", "tok-rec", tRec, expires); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.MarkRecovered(ctx, "a.com", "dev1", "short", tRec, tRec.Add(time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.MarkRecovered(ctx, "a.com", "dev1", "clean", tRec, expires); err != nil {
+		t.Fatal(err)
+	}
+	mr.FastForward(7 * 24 * time.Hour)
+	if _, isolated, err := s.StoreFingerprintWithStatus(ctx, "a.com", "dev1", "id", "clean", makeFeatures("clean"), "", nil, tRec.Add(7*24*time.Hour)); err != nil || isolated {
+		t.Fatalf("clean credential did not graduate: isolated=%v err=%v", isolated, err)
+	}
+	mr.FastForward(5 * 24 * time.Hour)
+	last := expires.Add(999 * time.Millisecond)
+	if twin, err := s.CheckTwin(ctx, "a.com", "dev1", "tok-rec", tRec, last); err != nil || !twin {
+		t.Fatalf("conflict lost in last valid second: twin=%v err=%v", twin, err)
+	}
+	if _, isolated, err := s.StoreFingerprintWithStatus(ctx, "a.com", "dev1", "id", "tok-rec", makeFeatures("late"), "", nil, last); err != nil || !isolated {
+		t.Fatalf("late conflicted report entered the baseline: isolated=%v err=%v", isolated, err)
+	}
+	if twin, err := s.CheckTwin(ctx, "a.com", "dev1", "tok-rec", tRec, expires.Add(time.Second)); err != nil || twin {
+		t.Fatalf("expired credential retained a conflict: twin=%v err=%v", twin, err)
+	}
+}
+
+func TestConcurrentRecoveryCapacityAndOrder(t *testing.T) {
+	ctx := t.Context()
+	s, _ := newTestStore(t, redis.WithTimeout(5*time.Second))
+	issued := time.Unix(1700000000, 0)
+	expires := issued.Add(opentivec.DefaultDeviceLifetime)
+	start := make(chan struct{})
+	accepted := make(chan string, 32)
+	var wg sync.WaitGroup
+	for i := range cap(accepted) {
+		wg.Go(func() {
+			<-start
+			tok := fmt.Sprint(i)
+			err := s.MarkRecovered(ctx, "site", "dev", tok, issued, expires)
+			if err == nil {
+				accepted <- tok
+			} else if !errors.Is(err, opentivec.ErrRecoveryCapacity) {
+				t.Error(err)
+			}
+		})
+	}
+	close(start)
+	wg.Wait()
+	close(accepted)
+	if len(accepted) != 16 {
+		t.Fatalf("accepted %d registrations, want 16", len(accepted))
+	}
+	check := func(tok string) bool {
+		t.Helper()
+		twin, err := s.CheckTwin(ctx, "site", "dev", tok, issued, issued.Add(time.Minute))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return twin
+	}
+	var tokens []string
+	for tok := range accepted {
+		tokens = append(tokens, tok)
+		check(tok)
+	}
+	// After all credentials have returned once, only the oldest can be unconflicted.
+	survivors := 0
+	for _, tok := range tokens {
+		if !check(tok) {
+			survivors++
+		}
+	}
+	if survivors != 1 {
+		t.Fatalf("concurrent recoveries left %d unconflicted credentials", survivors)
 	}
 }
 
@@ -802,7 +886,7 @@ func crc16CCITT(data []byte) uint16 {
 func redisHashSlot(key string) uint16 {
 	if s := strings.IndexByte(key, '{'); s >= 0 {
 		if e := strings.IndexByte(key[s+1:], '}'); e > 0 {
-			return crc16CCITT([]byte(key[s+1 : s+1+e])) % 16384
+			return crc16CCITT([]byte(key[s+1:s+1+e])) % 16384
 		}
 	}
 	return crc16CCITT([]byte(key)) % 16384
@@ -1025,24 +1109,27 @@ func TestClusterNoCrossSlotCommands(t *testing.T) {
 	// StoreFingerprint (touches fpKey + netKey in different slots) + churn + RecoverFingerprint
 	f1 := makeFeatures("cluster-a")
 	f2 := makeFeatures("cluster-b")
-	if _, err := s.StoreFingerprint(ctx, owner, "dig-1", "id-1", f1, "10.1.2.0", nil, now); err != nil {
+	if _, err := s.StoreFingerprint(ctx, owner, "dig-1", "id-1", "tok-1", f1, "10.1.2.0", nil, now); err != nil {
 		t.Fatalf("StoreFingerprint 1: %v", err)
 	}
-	if _, err := s.StoreFingerprint(ctx, owner, "dig-1", "id-1", f2, "10.1.2.0", nil, now.Add(time.Minute)); err != nil {
+	if _, err := s.StoreFingerprint(ctx, owner, "dig-1", "id-1", "tok-1", f2, "10.1.2.0", nil, now.Add(time.Minute)); err != nil {
 		t.Fatalf("StoreFingerprint 2 (churn): %v", err)
 	}
 	if match, err := s.RecoverFingerprint(ctx, owner, f2, "10.1.2.0", []string{"dig-1"}, nil, now.Add(2*time.Minute)); err != nil || match.ID != "id-1" {
 		t.Fatalf("RecoverFingerprint: match=%+v err=%v", match, err)
 	}
 
-	// MarkRecovered & CheckTwin
-	if err := s.MarkRecovered(ctx, owner, "dig-1", now); err != nil {
+	// MarkRecovered & CheckTwin + probation fingerprint isolation
+	if err := s.MarkRecovered(ctx, owner, "dig-1", "tok-rec", now, now.Add(opentivec.DefaultDeviceLifetime)); err != nil {
 		t.Fatalf("MarkRecovered: %v", err)
 	}
-	if _, err := s.CheckTwin(ctx, owner, "dig-1", now.Add(-time.Hour), now.Add(time.Minute)); err != nil {
+	if _, err := s.StoreFingerprint(ctx, owner, "dig-1", "id-1", "tok-rec", f1, "10.1.2.0", nil, now.Add(10*time.Second)); err != nil {
+		t.Fatalf("StoreFingerprint probation: %v", err)
+	}
+	if _, err := s.CheckTwin(ctx, owner, "dig-1", "tok-1", now.Add(-time.Hour), now.Add(time.Minute)); err != nil {
 		t.Fatalf("CheckTwin orig: %v", err)
 	}
-	if twin, err := s.CheckTwin(ctx, owner, "dig-1", now, now.Add(2*time.Minute)); err != nil || !twin {
+	if twin, err := s.CheckTwin(ctx, owner, "dig-1", "tok-rec", now, now.Add(2*time.Minute)); err != nil || !twin {
 		t.Fatalf("CheckTwin recovered: twin=%v err=%v", twin, err)
 	}
 

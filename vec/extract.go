@@ -7,6 +7,7 @@ import (
 	"time"
 	"unsafe"
 
+	"github.com/yaklang/opentivec/collect"
 	"github.com/yaklang/opentivec/fingerprint"
 )
 
@@ -16,9 +17,13 @@ const (
 	seedBrowserSketch uint64 = 0x9e3779b97f4a7c15
 )
 
-// Input bundles optional server-side (Tier 1) and browser/identity/graph (Tier 2) signals
+// Input bundles pure-data request Observation (Tier 1) and browser/identity/graph (Tier 2) signals
 // for extracting EVec64 or EVec128 visitor entity vectors.
+//
+// When Observation is populated, Extract64 and Extract128 operate completely without *http.Request.
+// Request remains supported as a zero-allocation fallback for live HTTP callers.
 type Input struct {
+	Observation           collect.RequestObservation
 	Request               *http.Request
 	HeaderOrder           []string
 	JA4                   string
@@ -46,8 +51,14 @@ type Input struct {
 func Extract64(in Input) EVec64 {
 	var v EVec64
 
+	hasObsHTTP := hasHTTPMeta(in.Observation.HTTP)
 	var ua string
-	if in.Request != nil {
+	switch {
+	case in.Observation.UA.Raw != "":
+		ua = strings.TrimSpace(in.Observation.UA.Raw)
+	case in.Observation.HTTP.UserAgent != "":
+		ua = strings.TrimSpace(in.Observation.HTTP.UserAgent)
+	case in.Request != nil:
 		ua = strings.TrimSpace(in.Request.Header.Get("User-Agent"))
 	}
 
@@ -58,15 +69,21 @@ func Extract64(in Input) EVec64 {
 	}
 
 	// --- Group 1B [16..27]: HTTP/JA4H/Locale ---
-	if in.Request != nil {
+	if hasObsHTTP {
+		fillHTTPMetaFeatures(&v, in.Observation.HTTP)
+	} else if in.Request != nil {
 		fillHTTPFeatures(&v, in.Request)
 	}
 
 	// --- Group 1C [28..39]: Passive TCP/JA4T & TLS/JA4 & cross-layer ---
+	tcp := in.TCP
+	if tcp == nil {
+		tcp = in.Observation.TCP
+	}
 	var tcpGuess string
-	if in.TCP != nil && in.TCP.hasData() {
+	if tcp != nil && tcp.HasData() {
 		v[DimHasTCPCtx] = 1
-		win, linux, macOS, ttlDist, guess := InferTCPOS(*in.TCP)
+		win, linux, macOS, ttlDist, guess := InferTCPOS(*tcp)
 		v[DimTCPOSWindows] = win
 		v[DimTCPOSLinux] = linux
 		v[DimTCPOSMacOSiOS] = macOS
@@ -75,25 +92,41 @@ func Extract64(in Input) EVec64 {
 	}
 
 	ja4 := strings.TrimSpace(in.JA4)
+	if ja4 == "" {
+		ja4 = strings.TrimSpace(in.Observation.JA4)
+	}
 	if ja4 != "" {
 		v[DimHasTLSCtx] = 1
 		fillJA4Features(&v, ja4)
 	}
 
-	if hasSignal(in.Signals, "header_mismatch") || checkHTTPHeaderMismatch(in.Request, ua) {
+	hdrMismatch := in.Observation.HeaderMismatch || hasSignal(in.Signals, "header_mismatch")
+	if !hdrMismatch {
+		if hasObsHTTP {
+			hdrMismatch = checkHTTPMetaMismatch(in.Observation.HTTP, ua)
+		} else {
+			hdrMismatch = checkHTTPHeaderMismatch(in.Request, ua)
+		}
+	}
+	if hdrMismatch {
 		v[DimCrossLayerHeaderMismatch] = 1
 	}
-	if hasSignal(in.Signals, "tls_mismatch") ||
+	if in.Observation.TLSMismatch ||
+		hasSignal(in.Signals, "tls_mismatch") ||
 		checkTLSMismatch(ua, ja4) ||
 		checkTCPOSMismatch(&v, tcpGuess) {
 		v[DimCrossLayerTLSTCPMismatch] = 1
 	}
 
 	// --- Group 1D [40..47]: HTTP header-order Walsh-Hadamard spectrum ---
-	fillHTTPOrderWH(&v, in.Request, in.HeaderOrder)
+	order := in.HeaderOrder
+	if len(order) == 0 {
+		order = in.Observation.HTTP.HeaderOrder
+	}
+	fillHTTPOrderWH(&v, in.Request, in.Observation.HTTP.HeaderNames, order)
 
 	// --- Group 1E [48..63]: L4/TLS/L7 SplitMix64 signed feature hash sketch ---
-	fillTransportL7Sketch(&v, in, ua, ja4)
+	fillTransportL7Sketch(&v, in, hasObsHTTP, tcp, ua, ja4)
 
 	return v
 }
@@ -117,6 +150,9 @@ func Extract128(in Input) EVec128 {
 	}
 
 	lang := in.BrowserLang
+	if lang == "" {
+		lang = in.Observation.HTTP.AcceptLanguage
+	}
 	if lang == "" && in.Request != nil {
 		lang = in.Request.Header.Get("Accept-Language")
 	}
@@ -322,6 +358,108 @@ func fillUAFeatures(v *EVec64, ua string) {
 	}
 }
 
+func hasHTTPMeta(m collect.HTTPMeta) bool {
+	return m.Method != "" ||
+		m.Proto != "" ||
+		m.ProtoMajor > 0 ||
+		m.HeaderCount > 0 ||
+		len(m.HeaderNames) > 0 ||
+		m.UserAgent != "" ||
+		m.Accept != "" ||
+		m.AcceptLanguage != "" ||
+		m.AcceptEncoding != "" ||
+		m.SecCHUA != "" ||
+		m.SecFetchSite != "" ||
+		m.SecFetchMode != "" ||
+		m.SecFetchDest != "" ||
+		m.SecFetchUser != "" ||
+		m.HasCookie ||
+		m.HasReferer ||
+		m.HasOrigin
+}
+
+func fillHTTPMetaFeatures(v *EVec64, m collect.HTTPMeta) {
+	switch {
+	case m.ProtoMajor >= 3:
+		v[DimHTTPProtoVersion] = 1.0
+	case m.ProtoMajor == 2:
+		v[DimHTTPProtoVersion] = 0.85
+	case m.ProtoMajor == 1 && m.ProtoMinor == 0:
+		v[DimHTTPProtoVersion] = 0.25
+	default:
+		v[DimHTTPProtoVersion] = 0.5
+	}
+
+	hdrCount := m.HeaderCount
+	if hdrCount == 0 {
+		hdrCount = len(m.HeaderNames)
+	}
+	v[DimHeaderCountNorm] = clamp01(float32(hdrCount) / 20.0)
+
+	al := m.AcceptLanguage
+	if al != "" {
+		v[DimHasAcceptLang] = 1
+		count := 1
+		for i := 0; i < len(al); i++ {
+			if al[i] == ',' {
+				count++
+			}
+		}
+		v[DimAcceptLangCount] = clamp01(float32(count) / 5.0)
+		if containsFoldASCII(al, ";q=") || containsFoldASCII(al, "; q=") {
+			v[DimAcceptLangQQuality] = 1
+		}
+	}
+
+	ae := m.AcceptEncoding
+	if hasEncodingToken(ae, "br") {
+		v[DimHasAcceptEncodingBr] = 1
+	}
+
+	hasSecFetch := m.SecFetchSite != "" ||
+		m.SecFetchMode != "" ||
+		m.SecFetchDest != "" ||
+		m.SecFetchUser != ""
+	if hasSecFetch {
+		v[DimHasSecFetch] = 1
+	}
+
+	hasSecCHUA := m.SecCHUA != ""
+	if hasSecCHUA {
+		v[DimHasSecCHUA] = 1
+	}
+	if m.HasCookie {
+		v[DimHasCookie] = 1
+	}
+	if m.HasReferer {
+		v[DimHasReferer] = 1
+	}
+	if m.HasOrigin {
+		v[DimHasOrigin] = 1
+	}
+
+	var comp float32
+	if v[DimHasUA] > 0 {
+		comp += 0.15
+	}
+	if m.Accept != "" {
+		comp += 0.15
+	}
+	if al != "" {
+		comp += 0.20
+	}
+	if ae != "" {
+		comp += 0.15
+	}
+	if hasSecFetch {
+		comp += 0.20
+	}
+	if hasSecCHUA || v[DimHasAcceptEncodingBr] > 0 || m.UpgradeInsecureRequests {
+		comp += 0.15
+	}
+	v[DimHeaderBrowserCompleteness] = clamp01(comp)
+}
+
 func fillHTTPFeatures(v *EVec64, r *http.Request) {
 	switch {
 	case r.ProtoMajor >= 3:
@@ -401,6 +539,21 @@ func fillHTTPFeatures(v *EVec64, r *http.Request) {
 	v[DimHeaderBrowserCompleteness] = clamp01(comp)
 }
 
+func parsePositiveInt(s string) int {
+	if len(s) == 0 {
+		return 0
+	}
+	n := 0
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if c < '0' || c > '9' {
+			return 0
+		}
+		n = n*10 + int(c-'0')
+	}
+	return n
+}
+
 func fillJA4Features(v *EVec64, ja4 string) {
 	if len(ja4) >= 3 {
 		switch {
@@ -435,7 +588,7 @@ func fillJA4Features(v *EVec64, ja4 string) {
 	}
 }
 
-func fillHTTPOrderWH(v *EVec64, r *http.Request, order []string) {
+func fillHTTPOrderWH(v *EVec64, r *http.Request, headerNames, order []string) {
 	var bins [8]float32
 	if len(order) > 0 {
 		denom := float32(len(order))
@@ -443,6 +596,11 @@ func fillHTTPOrderWH(v *EVec64, r *http.Request, order []string) {
 			h := SplitMix64(hashStringLowerMix(14695981039346656037^seedHeaderOrder, name))
 			weight := 1.0 - float32(i)/denom
 			bins[h&7] += weight
+		}
+	} else if len(headerNames) > 0 {
+		for _, name := range headerNames {
+			h := SplitMix64(hashStringLowerMix(14695981039346656037^seedHeaderOrder, name))
+			bins[h&7] += 1.0
 		}
 	} else if r != nil && len(r.Header) > 0 {
 		for name := range r.Header {
@@ -458,7 +616,7 @@ func fillHTTPOrderWH(v *EVec64, r *http.Request, order []string) {
 	copy(v[DimHTTPOrderWH0:DimHTTPOrderWH7+1], wh[:])
 }
 
-func fillTransportL7Sketch(v *EVec64, in Input, ua, ja4 string) {
+func fillTransportL7Sketch(v *EVec64, in Input, hasObsHTTP bool, tcp *TCPMeta, ua, ja4 string) {
 	var tmp [16]float32
 	dst := tmp[:]
 	if ua != "" {
@@ -485,7 +643,31 @@ func fillTransportL7Sketch(v *EVec64, in Input, ua, ja4 string) {
 			}
 		}
 	}
-	if in.Request != nil {
+	if hasObsHTTP {
+		m := in.Observation.HTTP
+		if m.Method != "" {
+			HashSignedFeatureLower(dst, seedTransportL7, "m", m.Method, 0.5)
+		}
+		if m.Proto != "" {
+			HashSignedFeatureLower(dst, seedTransportL7, "p", m.Proto, 0.5)
+		}
+		var hAcc [16]int32
+		for _, k := range m.HeaderNames {
+			var one [16]float32
+			HashSignedFeatureLower(one[:], seedTransportL7, "h", k, 400)
+			for i := 0; i < 16; i++ {
+				hAcc[i] += int32(one[i])
+			}
+		}
+		for i := 0; i < 16; i++ {
+			if hAcc[i] != 0 {
+				dst[i] += float32(hAcc[i]) * 0.001
+			}
+		}
+		if m.AcceptLanguage != "" {
+			HashSignedFeatureLower(dst, seedTransportL7, "al", m.AcceptLanguage, 0.6)
+		}
+	} else if in.Request != nil {
 		if in.Request.Method != "" {
 			HashSignedFeatureLower(dst, seedTransportL7, "m", in.Request.Method, 0.5)
 		}
@@ -514,11 +696,11 @@ func fillTransportL7Sketch(v *EVec64, in Input, ua, ja4 string) {
 	if ja4 != "" {
 		HashSignedFeatureLower(dst, seedTransportL7, "ja4", ja4, 1.5)
 	}
-	if in.TCP != nil && in.TCP.hasData() {
-		if in.TCP.JA4T != "" {
-			HashSignedFeatureLower(dst, seedTransportL7, "ja4t", in.TCP.JA4T, 1.2)
+	if tcp != nil && tcp.HasData() {
+		if tcp.JA4T != "" {
+			HashSignedFeatureLower(dst, seedTransportL7, "ja4t", tcp.JA4T, 1.2)
 		}
-		for _, opt := range in.TCP.Options {
+		for _, opt := range tcp.Options {
 			HashSignedFeatureLower(dst, seedTransportL7, "topt", opt, 0.4)
 		}
 	}
@@ -620,6 +802,58 @@ func fillBrowserFPSketch(out *EVec128, feats fingerprint.Features) {
 		HashSignedFeature(dst, seedBrowserSketch, code, digest, w)
 	}
 	NormalizeSliceL2(dst)
+}
+
+func checkHTTPMetaMismatch(m collect.HTTPMeta, ua string) bool {
+	if strings.TrimSpace(m.SecCHUA) != "" && ua != "" {
+		var buf [384]byte
+		n := min(len(ua), len(buf))
+		for i := 0; i < n; i++ {
+			c := ua[i]
+			if c >= 'A' && c <= 'Z' {
+				c += 'a' - 'A'
+			}
+			buf[i] = c
+		}
+		lu := unsafe.String(&buf[0], n)
+		if isFirefoxUALower(lu) || isSafariUALower(lu) {
+			return true
+		}
+	}
+	if platformRaw := strings.TrimSpace(m.SecCHUAPlatform); platformRaw != "" && ua != "" {
+		platform := strings.Trim(platformRaw, `"'`)
+		if platformContradictsUA(platform, ua) {
+			return true
+		}
+	}
+	if equalFoldASCII(strings.TrimSpace(m.SecFetchMode), "navigate") &&
+		equalFoldASCII(strings.TrimSpace(m.XRequestedWith), "XMLHttpRequest") {
+		return true
+	}
+	if fetchSite := strings.TrimSpace(m.SecFetchSite); fetchSite != "" {
+		if !equalFoldASCII(fetchSite, "same-origin") &&
+			!equalFoldASCII(fetchSite, "same-site") &&
+			!equalFoldASCII(fetchSite, "cross-site") &&
+			!equalFoldASCII(fetchSite, "none") {
+			return true
+		}
+	}
+	hasSecFetch := m.SecFetchSite != "" || m.SecFetchMode != "" || m.SecFetchDest != ""
+	if hasSecFetch && ua != "" {
+		var buf [384]byte
+		n := min(len(ua), len(buf))
+		for i := 0; i < n; i++ {
+			c := ua[i]
+			if c >= 'A' && c <= 'Z' {
+				c += 'a' - 'A'
+			}
+			buf[i] = c
+		}
+		if isLegacyPreSecFetchUALower(unsafe.String(&buf[0], n)) {
+			return true
+		}
+	}
+	return false
 }
 
 func checkHTTPHeaderMismatch(r *http.Request, ua string) bool {

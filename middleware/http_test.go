@@ -11,18 +11,18 @@ import (
 	"time"
 
 	"github.com/yaklang/opentivec"
+	"github.com/yaklang/opentivec/collect/web"
 	"github.com/yaklang/opentivec/fingerprint"
-	"github.com/yaklang/opentivec/web"
 )
 
 type testStore struct {
-	hits          []opentivec.Hit
-	storedFPs     int
-	churn         int
-	busyEgress    bool
-	recoverMatch  opentivec.RecoverMatch
-	flagged       bool
-	twin          bool
+	hits         []opentivec.Hit
+	storedFPs    int
+	churn        int
+	busyEgress   bool
+	recoverMatch opentivec.RecoverMatch
+	flagged      bool
+	twin         bool
 }
 
 func (s *testStore) PutBan(_ context.Context, _ opentivec.Ban, _ []opentivec.Identifier, _ time.Time) (string, error) {
@@ -47,15 +47,17 @@ func (s *testStore) Link(_ context.Context, _ string, _, _ opentivec.Identifier,
 func (s *testStore) Linked(_ context.Context, _ string, _ []opentivec.Identifier, _ map[string][]string, _ time.Time) ([]opentivec.Identifier, error) {
 	return nil, nil
 }
-func (s *testStore) StoreFingerprint(_ context.Context, _, _, _ string, _ fingerprint.Features, _ string, _ fingerprint.Matcher, _ time.Time) (int, error) {
+func (s *testStore) StoreFingerprint(_ context.Context, _, _, _, _ string, _ fingerprint.Features, _ string, _ fingerprint.Matcher, _ time.Time) (int, error) {
 	s.storedFPs++
 	return s.churn, nil
 }
 func (s *testStore) RecoverFingerprint(_ context.Context, _ string, _ fingerprint.Features, _ string, _ []string, _ fingerprint.Matcher, _ time.Time) (opentivec.RecoverMatch, error) {
 	return s.recoverMatch, nil
 }
-func (s *testStore) MarkRecovered(_ context.Context, _, _ string, _ time.Time) error { return nil }
-func (s *testStore) CheckTwin(_ context.Context, _, _ string, _, _ time.Time) (bool, error) {
+func (s *testStore) MarkRecovered(_ context.Context, _, _, _ string, _, _ time.Time) error {
+	return nil
+}
+func (s *testStore) CheckTwin(_ context.Context, _, _, _ string, _, _ time.Time) (bool, error) {
 	return s.twin, nil
 }
 func (s *testStore) RecordEgressDevice(_ context.Context, _, _, _ string, _ time.Duration, _ int, _ time.Time) (bool, error) {

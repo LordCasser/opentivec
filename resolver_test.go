@@ -115,8 +115,8 @@ func TestEngineIdentityDriftVetoesTrust(t *testing.T) {
 	now := time.Date(2026, 12, 12, 2, 0, 0, 0, time.UTC)
 	var signals []opentivec.Signal
 	eng, err := opentivec.NewEngine(opentivec.Config{
-		Secret: "drift-test-secret",
-		Store:  memory.New(),
+		Secret:      "drift-test-secret",
+		Store:       memory.New(),
 		JA4Resolver: opentivec.JA4HeaderResolver("X-JA4"),
 		SubjectResolver: func(r *http.Request) string {
 			return r.Header.Get("X-User")

@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/yaklang/opentivec/collect"
 	"github.com/yaklang/opentivec/fingerprint"
 )
 
@@ -54,22 +55,22 @@ func TestPrefixIdentity(t *testing.T) {
 		{
 			name: "full_browser_tcp_signals",
 			in: Input{
-				Request:               makeChromeRequest(),
-				HeaderOrder:           []string{"Host", "User-Agent", "Sec-Ch-Ua", "Accept", "Accept-Language"},
-				JA4:                   "t13d1516h2_8daaf6152771_e5627efa2ab1",
-				TCP:                   &TCPMeta{TTL: 120, WindowSize: 64240, MSS: 1460, WindowScale: 8, DF: true, Options: []string{"mss", "nop", "ws", "nop", "nop", "sack"}},
-				Features:              makeFullBrowserFeatures(),
-				Signals:               []string{"canvas_noise", "env_mismatch"},
-				ChurnCount:            2,
-				CadenceCV:             0.12,
-				DeviceAge:             7 * 24 * time.Hour,
-				HasDeviceCookie:       true,
-				HasVerifiedSubject:    true,
-				SharedNetwork:         true,
-				LinkedAccounts:        2,
-				LinkedIPs:             3,
-				BrowserTimezone:       "America/New_York",
-				BrowserLang:           "en-US",
+				Request:            makeChromeRequest(),
+				HeaderOrder:        []string{"Host", "User-Agent", "Sec-Ch-Ua", "Accept", "Accept-Language"},
+				JA4:                "t13d1516h2_8daaf6152771_e5627efa2ab1",
+				TCP:                &TCPMeta{TTL: 120, WindowSize: 64240, MSS: 1460, WindowScale: 8, DF: true, Options: []string{"mss", "nop", "ws", "nop", "nop", "sack"}},
+				Features:           makeFullBrowserFeatures(),
+				Signals:            []string{"canvas_noise", "env_mismatch"},
+				ChurnCount:         2,
+				CadenceCV:          0.12,
+				DeviceAge:          7 * 24 * time.Hour,
+				HasDeviceCookie:    true,
+				HasVerifiedSubject: true,
+				SharedNetwork:      true,
+				LinkedAccounts:     2,
+				LinkedIPs:          3,
+				BrowserTimezone:    "America/New_York",
+				BrowserLang:        "en-US",
 			},
 		},
 	}
@@ -450,5 +451,71 @@ func TestTypeClassifierTrainWeighted(t *testing.T) {
 	label, conf := clf.PredictLabel(v)
 	if label != TypeScanner || conf < 0.7 {
 		t.Fatalf("expected TypeScanner with conf>=0.7 after weighted training, got %s (%.2f)", label, conf)
+	}
+}
+
+func TestOfflineObservationExtractionParity(t *testing.T) {
+	req := makeChromeRequest()
+	order := []string{"Host", "User-Agent", "Sec-Ch-Ua", "Accept", "Accept-Language"}
+	ja4 := "t13d1516h2_8daaf6152771_e5627efa2ab1"
+	tcp := &TCPMeta{
+		TTL:         120,
+		WindowSize:  64240,
+		MSS:         1460,
+		WindowScale: 8,
+		DF:          true,
+		Options:     []string{"mss", "nop", "ws", "nop", "nop", "sack"},
+	}
+
+	obs := collect.ObserveRequest(req,
+		collect.WithJA4(ja4),
+		collect.WithHeaderOrder(order),
+		collect.WithTCP(tcp),
+	)
+	rawJSON, err := json.Marshal(obs)
+	if err != nil {
+		t.Fatalf("json.Marshal(obs): %v", err)
+	}
+	var offlineObs collect.RequestObservation
+	if err := json.Unmarshal(rawJSON, &offlineObs); err != nil {
+		t.Fatalf("json.Unmarshal(obs): %v", err)
+	}
+
+	feats := makeFullBrowserFeatures()
+	onlineIn := Input{
+		Request:            req,
+		HeaderOrder:        order,
+		JA4:                ja4,
+		TCP:                tcp,
+		Features:           feats,
+		Signals:            []string{"canvas_noise"},
+		DeviceAge:          48 * time.Hour,
+		HasDeviceCookie:    true,
+		HasVerifiedSubject: true,
+		BrowserTimezone:    "Asia/Shanghai",
+	}
+	offlineIn := Input{
+		Observation:        offlineObs,
+		Features:           feats,
+		Signals:            []string{"canvas_noise"},
+		DeviceAge:          48 * time.Hour,
+		HasDeviceCookie:    true,
+		HasVerifiedSubject: true,
+		BrowserTimezone:    "Asia/Shanghai",
+	}
+
+	v64Online := Extract64(onlineIn)
+	v64Offline := Extract64(offlineIn)
+	if v64Online != v64Offline {
+		t.Fatalf("offline Extract64 mismatch:\nonline:  %v\noffline: %v", v64Online, v64Offline)
+	}
+
+	v128Online := Extract128(onlineIn)
+	v128Offline := Extract128(offlineIn)
+	if v128Online != v128Offline {
+		t.Fatalf("offline Extract128 mismatch:\nonline:  %v\noffline: %v", v128Online, v128Offline)
+	}
+	if v128Offline.To64() != v64Offline {
+		t.Fatal("offline prefix identity violated: Extract128(offlineIn).To64() != Extract64(offlineIn)")
 	}
 }

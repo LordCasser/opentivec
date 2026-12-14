@@ -1,0 +1,286 @@
+package telemetry
+
+import (
+	"bytes"
+	"context"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/yaklang/opentivec/fingerprint"
+)
+
+func TestJSONLRoundTrip(t *testing.T) {
+	var buf bytes.Buffer
+	sink := NewJSONLWriter(&buf)
+	ts := time.Date(2026, 12, 13, 12, 0, 0, 0, time.UTC)
+
+	fA := fingerprint.Features{"gl": "gpu-vendor-a", "pf": "platform-mac"}
+	fB := fingerprint.Features{"gl": "gpu-vendor-a", "pf": "platform-win"}
+
+	sink.Emit(context.Background(), Event{
+		Kind:  KindFinger,
+		Time:  ts,
+		Owner: "example.com",
+		Finger: &FingerEvent{
+			DeviceDigest: "dev-a",
+			TokenDigest:  "tok-a",
+			Source:       "fresh",
+			Features:     fA,
+		},
+	})
+	sink.Emit(context.Background(), Event{
+		Kind:  KindRecover,
+		Time:  ts.Add(time.Minute),
+		Owner: "example.com",
+		Recover: &RecoverEvent{
+			DeviceDigest: "dev-a",
+			TokenDigest:  "tok-b",
+			Candidate:    fA,
+			Current:      fB,
+			Account:      true,
+		},
+	})
+	sink.Emit(context.Background(), Event{
+		Kind:  KindTwinSplit,
+		Time:  ts.Add(2 * time.Minute),
+		Owner: "example.com",
+		TwinSplit: &TwinSplitEvent{
+			OldDeviceDigest: "dev-a",
+			OldTokenDigest:  "tok-b",
+			NewDeviceDigest: "dev-b",
+			NewTokenDigest:  "tok-b2",
+		},
+	})
+
+	if err := sink.Err(); err != nil {
+		t.Fatalf("JSONLWriter error: %v", err)
+	}
+
+	events, err := ReadJSONL(&buf)
+	if err != nil {
+		t.Fatalf("ReadJSONL: %v", err)
+	}
+	if len(events) != 3 {
+		t.Fatalf("expected 3 events, got %d", len(events))
+	}
+	if events[0].Version != CurrentVersion || events[0].Kind != KindFinger || events[0].Finger.TokenDigest != "tok-a" {
+		t.Fatalf("unexpected finger event: %+v", events[0])
+	}
+	if events[1].Kind != KindRecover || events[1].Recover.Candidate["pf"] != fA["pf"] || events[1].Recover.Current["pf"] != fB["pf"] {
+		t.Fatalf("unexpected recover event: %+v", events[1].Recover)
+	}
+	if events[2].Kind != KindTwinSplit || events[2].TwinSplit.OldTokenDigest != "tok-b" || events[2].TwinSplit.NewDeviceDigest != "dev-b" {
+		t.Fatalf("unexpected twin_split event: %+v", events[2].TwinSplit)
+	}
+}
+
+func TestDecisionBanLiftTelemetryRoundTrip(t *testing.T) {
+	var buf bytes.Buffer
+	sink := NewJSONLWriter(&buf)
+	ts := time.Date(2026, 12, 13, 20, 0, 0, 0, time.UTC)
+
+	risk := RiskFeatures{
+		ChurnCount:          2,
+		CanvasNoise:         true,
+		HeaderMismatch:      true,
+		NewIdentityOnBusyIP: true,
+	}
+	ids := []DigestRef{
+		{Kind: "device", Digest: "dev-digest-1"},
+		{Kind: "ip", Digest: "ip-digest-1", Linked: true},
+	}
+
+	sink.Emit(context.Background(), Event{
+		Kind:  KindDecision,
+		Time:  ts,
+		Owner: "example.com",
+		Decision: &DecisionEvent{
+			DeviceDigest: "dev-digest-1",
+			TokenDigest:  "tok-digest-1",
+			Identifiers:  ids,
+			Allowed:      true,
+			BusyEgress:   true,
+			Signals:      []string{"canvas_noise", "header_mismatch"},
+			Risk:         risk,
+			RiskScore:    0.81,
+		},
+	})
+	sink.Emit(context.Background(), Event{
+		Kind:  KindBan,
+		Time:  ts.Add(time.Minute),
+		Owner: "example.com",
+		Ban: &BanEvent{
+			Scope:       "example.com",
+			EntityID:    "ent-1",
+			Source:      "waf",
+			Reason:      "credential-stuffing",
+			Identifiers: ids,
+			Trigger:     &risk,
+		},
+	})
+	sink.Emit(context.Background(), Event{
+		Kind:  KindLift,
+		Time:  ts.Add(2 * time.Minute),
+		Owner: "example.com",
+		Lift: &LiftEvent{
+			Scope:         "example.com",
+			EntityID:      "ent-1",
+			Reason:        "confirmed-fp",
+			FalsePositive: true,
+		},
+	})
+
+	events, err := ReadJSONL(&buf)
+	if err != nil {
+		t.Fatalf("ReadJSONL: %v", err)
+	}
+	if len(events) != 3 {
+		t.Fatalf("expected 3 events, got %d", len(events))
+	}
+	if events[0].Decision == nil || !events[0].Decision.Risk.CanvasNoise || len(events[0].Decision.Identifiers) != 2 {
+		t.Fatalf("unexpected decision event: %+v", events[0].Decision)
+	}
+	if events[1].Ban == nil || events[1].Ban.Trigger == nil || events[1].Ban.EntityID != "ent-1" {
+		t.Fatalf("unexpected ban event: %+v", events[1].Ban)
+	}
+	if events[2].Lift == nil || !events[2].Lift.FalsePositive || events[2].Lift.Reason != "confirmed-fp" {
+		t.Fatalf("unexpected lift event: %+v", events[2].Lift)
+	}
+}
+
+func TestFlushCompletesUnderContinuousFeedback(t *testing.T) {
+	// Each delivery produces its successor, so the feedback lane never goes
+	// idle. Flush must still drain the observation that was already queued.
+	var cs *ChannelSink
+	first := make(chan struct{})
+	observed := make(chan struct{})
+	cs = NewChannelSink(ChannelConfig{
+		Target: SinkFunc(func(ctx context.Context, ev Event) {
+			if ev.Kind == KindDecision {
+				close(observed)
+				return
+			}
+			cs.Emit(ctx, ev)
+			select {
+			case first <- struct{}{}:
+			default:
+			}
+		}),
+		BufferSize: 1, FeedbackBufferSize: 1,
+	})
+	defer cs.Close()
+	cs.Emit(t.Context(), Event{Kind: KindBan})
+	<-first
+	cs.Emit(t.Context(), Event{Kind: KindDecision})
+	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+	defer cancel()
+	if err := cs.Flush(ctx); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-observed:
+	default:
+		t.Fatal("flush skipped an already queued decision")
+	}
+}
+
+func TestChannelSinkConcurrentCloseAccountsForEveryEvent(t *testing.T) {
+	for range 100 {
+		cs := NewChannelSink(ChannelConfig{BufferSize: 2, FeedbackBufferSize: 2})
+		start := make(chan struct{})
+		var wg sync.WaitGroup
+		for _, kind := range []EventKind{KindDecision, KindBan} {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				<-start
+				cs.Emit(t.Context(), Event{Kind: kind})
+			}()
+		}
+		close(start)
+		if err := cs.Close(); err != nil {
+			t.Fatal(err)
+		}
+		wg.Wait()
+		if s := cs.Stats(); s.Delivered+s.Dropped != s.Emitted {
+			t.Fatalf("an event was orphaned at shutdown: %+v", s)
+		}
+	}
+}
+
+func TestChannelSinkPriorityNonBlockingDropAndLossIntervals(t *testing.T) {
+	ts := time.Date(2026, 12, 14, 1, 0, 0, 0, time.UTC)
+	blockCh := make(chan struct{})
+	var delivered []Event
+	target := SinkFunc(func(_ context.Context, ev Event) {
+		<-blockCh
+		delivered = append(delivered, ev)
+	})
+
+	cs := NewChannelSink(ChannelConfig{
+		Target:             target,
+		BufferSize:         2,
+		FeedbackBufferSize: 2,
+	})
+	ctx := context.Background()
+
+	// First event enters target and blocks on blockCh; next 2 obs buffer; subsequent obs drop without blocking.
+	for i := range 6 {
+		cs.Emit(ctx, Event{
+			ID:       "obs-" + string(rune('a'+i)),
+			Kind:     KindDecision,
+			Time:     ts.Add(time.Duration(i) * time.Second),
+			Owner:    "example.com",
+			Decision: &DecisionEvent{Allowed: true},
+		})
+	}
+
+	// Feedback lane remains unblocked even though observation lane overflowed; overflow feedback lane too.
+	for i := range 4 {
+		cs.Emit(ctx, Event{
+			ID:    "fb-" + string(rune('a'+i)),
+			Kind:  KindBan,
+			Time:  ts.Add(10*time.Minute + time.Duration(i)*time.Second),
+			Owner: "example.com",
+			Ban:   &BanEvent{Scope: "example.com", EntityID: "ent"},
+		})
+	}
+
+	close(blockCh)
+	if err := cs.Flush(ctx); err != nil {
+		t.Fatalf("Flush: %v", err)
+	}
+	if err := cs.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+
+	stats := cs.Stats()
+	if stats.Emitted != 10 {
+		t.Fatalf("expected Emitted=10, got %d", stats.Emitted)
+	}
+	if stats.DroppedObservations == 0 || len(stats.ObservationLosses) == 0 {
+		t.Fatalf("expected observation drops and loss ranges to be recorded, got %+v", stats)
+	}
+	if stats.DroppedFeedback == 0 || len(stats.FeedbackLosses) == 0 {
+		t.Fatalf("expected feedback drops and loss ranges to be recorded, got %+v", stats)
+	}
+	if !stats.FeedbackLosses[0].Overlaps(ts.Add(9*time.Minute), ts.Add(11*time.Minute)) {
+		t.Fatalf("expected feedback loss window to overlap drop timestamp, got %+v", stats.FeedbackLosses)
+	}
+	if stats.Delivered+stats.Dropped != stats.Emitted {
+		t.Fatalf("conservation mismatch: delivered=%d + dropped=%d != emitted=%d",
+			stats.Delivered, stats.Dropped, stats.Emitted)
+	}
+
+	// EventKey idempotency: explicit ID vs payload hash fallback.
+	ev1 := Event{Kind: KindRecover, Time: ts, Owner: "a.com", Recover: &RecoverEvent{DeviceDigest: "d1", TokenDigest: "t1"}}
+	ev2 := Event{Kind: KindRecover, Time: ts, Owner: "a.com", Recover: &RecoverEvent{DeviceDigest: "d1", TokenDigest: "t1"}}
+	ev3 := Event{Kind: KindRecover, Time: ts, Owner: "a.com", Recover: &RecoverEvent{DeviceDigest: "d1", TokenDigest: "t2"}}
+	if EventKey(ev1) != EventKey(ev2) {
+		t.Fatal("expected identical content+timestamp events without ID to produce same EventKey")
+	}
+	if EventKey(ev1) == EventKey(ev3) {
+		t.Fatal("expected distinct recovery tokens to produce different EventKeys")
+	}
+}

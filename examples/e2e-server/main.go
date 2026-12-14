@@ -14,11 +14,12 @@ import (
 
 	goredis "github.com/redis/go-redis/v9"
 	"github.com/yaklang/opentivec"
-	"github.com/yaklang/opentivec/adaptive"
 	"github.com/yaklang/opentivec/fingerprint"
+	"github.com/yaklang/opentivec/infer"
 	"github.com/yaklang/opentivec/middleware"
 	"github.com/yaklang/opentivec/store/memory"
 	redisstore "github.com/yaklang/opentivec/store/redis"
+	"github.com/yaklang/opentivec/telemetry"
 )
 
 func main() {
@@ -65,11 +66,50 @@ func main() {
 	var sigMu sync.Mutex
 	var signals []opentivec.Signal
 
+	var telMu sync.Mutex
+	var telEvents []telemetry.Event
+	var fileLog *telemetry.JSONLWriter
+	if logPath := strings.TrimSpace(os.Getenv("OTV_TELEMETRY_LOG")); logPath != "" {
+		f, err := os.OpenFile(logPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644)
+		if err != nil {
+			log.Fatalf("open telemetry log %s: %v", logPath, err)
+		}
+		fileLog = telemetry.NewJSONLWriter(f)
+	}
+	telSink := telemetry.SinkFunc(func(ctx context.Context, ev telemetry.Event) {
+		telMu.Lock()
+		telEvents = append(telEvents, ev)
+		telMu.Unlock()
+		if fileLog != nil {
+			fileLog.Emit(ctx, ev)
+		}
+	})
+
+	var loadedMatcher *infer.Matcher
+	if modelPath := strings.TrimSpace(os.Getenv("OTV_MATCHER_MODEL")); modelPath != "" {
+		m, err := infer.LoadMatcher(modelPath)
+		if err != nil {
+			log.Fatalf("load matcher model %s: %v", modelPath, err)
+		}
+		loadedMatcher = m
+	} else {
+		m, err := infer.NewMatcher(infer.MatcherModel{
+			Version: infer.CurrentMatcherModelVersion,
+			Profile: *fpProfile,
+			Learned: false,
+		})
+		if err != nil {
+			log.Fatalf("init default read-only matcher: %v", err)
+		}
+		loadedMatcher = m
+	}
+
 	cfg := opentivec.Config{
 		Secret:               secret,
 		Store:                store,
 		PrivateIPsIndividual: true,
-		FingerprintProfile:   fpProfile,
+		Matcher:              loadedMatcher,
+		Telemetry:            telSink,
 		SpreadPolicy:         &policy,
 		BusyEgressDeviceAge:  busyAge,
 		EnableCadenceCheck:   true,
@@ -112,9 +152,6 @@ func main() {
 			sigMu.Unlock()
 		},
 	}
-
-	model := adaptive.NewModel(fpProfile)
-	model.Attach(&cfg)
 
 	engine, err := opentivec.NewEngine(cfg)
 	if err != nil {
@@ -266,29 +303,20 @@ func main() {
 		_ = json.NewEncoder(w).Encode(out)
 	})
 
-	root.HandleFunc("/admin/adaptive", func(w http.ResponseWriter, r *http.Request) {
-		raw, err := model.MarshalJSON()
-		if err != nil {
-			http.Error(w, err.Error(), http.StatusInternalServerError)
-			return
+	root.HandleFunc("/admin/telemetry", func(w http.ResponseWriter, r *http.Request) {
+		telMu.Lock()
+		events := append([]telemetry.Event(nil), telEvents...)
+		telMu.Unlock()
+		kinds := make(map[string]int, 3)
+		for _, ev := range events {
+			kinds[string(ev.Kind)]++
 		}
-		benignScore, _ := model.Risk.Score(adaptive.RiskInput{})
-		maliciousScore, _ := model.Risk.Score(adaptive.RiskInput{
-			ChurnCount:          4,
-			CanvasNoise:         true,
-			EnvMismatch:         true,
-			NewIdentityOnBusyIP: true,
-			PriorBans:           2,
-		})
-		var snap map[string]any
-		_ = json.Unmarshal(raw, &snap)
 		w.Header().Set("Content-Type", "application/json")
 		_ = json.NewEncoder(w).Encode(map[string]any{
-			"weights":         model.Tracker.Weights(),
-			"matcher_ready":   model.Matcher.Ready(),
-			"benign_risk":     benignScore,
-			"malicious_risk":  maliciousScore,
-			"snapshot":        snap,
+			"count":           len(events),
+			"kinds":           kinds,
+			"matcher_learned": loadedMatcher.Learned(),
+			"events":          events,
 		})
 	})
 

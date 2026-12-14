@@ -2,6 +2,7 @@ package memory_test
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"sync"
 	"testing"
@@ -301,15 +302,15 @@ func TestFingerprintStoreChurnRecoverAndConflict(t *testing.T) {
 	owner := "t:1"
 
 	f1 := makeFeatures("machine-a")
-	churn, err := s.StoreFingerprint(ctx, owner, "dig-a", "id-a", f1, "1.2.3.0", nil, now)
+	churn, err := s.StoreFingerprint(ctx, owner, "dig-a", "id-a", "tok-a", f1, "1.2.3.0", nil, now)
 	if err != nil || churn != 0 {
 		t.Fatalf("initial StoreFingerprint: churn=%d, err=%v", churn, err)
 	}
 
-	// Unique recovery via network.
+	// Unique recovery via network returns matched baseline Candidate features.
 	match, err := s.RecoverFingerprint(ctx, owner, f1, "1.2.3.0", nil, nil, now.Add(time.Hour))
-	if err != nil || match.ID != "id-a" || match.Device != "dig-a" || match.Account {
-		t.Fatalf("expected network recovery match, got %+v, err=%v", match, err)
+	if err != nil || match.ID != "id-a" || match.Device != "dig-a" || match.Account || len(match.Candidate) != len(f1) {
+		t.Fatalf("expected network recovery match with Candidate, got %+v, err=%v", match, err)
 	}
 
 	// Recovery via accountDevices sets Account=true, and duplicate in network does not conflict.
@@ -319,7 +320,7 @@ func TestFingerprintStoreChurnRecoverAndConflict(t *testing.T) {
 	}
 
 	// Conflict abort: another distinct device ID with identical fingerprint on same network.
-	_, err = s.StoreFingerprint(ctx, owner, "dig-b", "id-b", f1, "1.2.3.0", nil, now.Add(2*time.Hour))
+	_, err = s.StoreFingerprint(ctx, owner, "dig-b", "id-b", "tok-b", f1, "1.2.3.0", nil, now.Add(2*time.Hour))
 	if err != nil {
 		t.Fatalf("StoreFingerprint b: %v", err)
 	}
@@ -330,11 +331,11 @@ func TestFingerprintStoreChurnRecoverAndConflict(t *testing.T) {
 
 	// Churn detection when features change drastically.
 	fOther := makeFeatures("completely-different")
-	churn, err = s.StoreFingerprint(ctx, owner, "dig-a", "id-a", fOther, "1.2.3.0", nil, now.Add(4*time.Hour))
+	churn, err = s.StoreFingerprint(ctx, owner, "dig-a", "id-a", "tok-a", fOther, "1.2.3.0", nil, now.Add(4*time.Hour))
 	if err != nil || churn != 1 {
 		t.Fatalf("expected churn=1, got %d, err=%v", churn, err)
 	}
-	churn, err = s.StoreFingerprint(ctx, owner, "dig-a", "id-a", f1, "1.2.3.0", nil, now.Add(5*time.Hour))
+	churn, err = s.StoreFingerprint(ctx, owner, "dig-a", "id-a", "tok-a", f1, "1.2.3.0", nil, now.Add(5*time.Hour))
 	if err != nil || churn != 2 {
 		t.Fatalf("expected churn=2, got %d, err=%v", churn, err)
 	}
@@ -414,7 +415,7 @@ func TestFingerprintCustomProfile(t *testing.T) {
 		"screen": "1179x2556",
 		"lang":   "zh-CN",
 	}
-	churn, err := s.StoreFingerprint(ctx, owner, "dig-m1", "id-m1", f1, "10.0.1.0", mobileProfile, now)
+	churn, err := s.StoreFingerprint(ctx, owner, "dig-m1", "id-m1", "tok-m1", f1, "10.0.1.0", mobileProfile, now)
 	if err != nil || churn != 0 {
 		t.Fatalf("initial StoreFingerprint: churn=%d, err=%v", churn, err)
 	}
@@ -450,7 +451,7 @@ func TestFingerprintCustomProfile(t *testing.T) {
 	}
 
 	// Minor change does not trigger churn.
-	churn, err = s.StoreFingerprint(ctx, owner, "dig-m1", "id-m1", fMinor, "10.0.1.0", mobileProfile, now.Add(4*time.Minute))
+	churn, err = s.StoreFingerprint(ctx, owner, "dig-m1", "id-m1", "tok-m1", fMinor, "10.0.1.0", mobileProfile, now.Add(4*time.Minute))
 	if err != nil || churn != 0 {
 		t.Fatalf("expected churn=0 for minor change, got %d, err=%v", churn, err)
 	}
@@ -462,44 +463,126 @@ func TestFingerprintCustomProfile(t *testing.T) {
 		"screen": "1080x2400",
 		"lang":   "en-US",
 	}
-	churn, err = s.StoreFingerprint(ctx, owner, "dig-m1", "id-m1", fChurn, "10.0.1.0", mobileProfile, now.Add(5*time.Minute))
+	churn, err = s.StoreFingerprint(ctx, owner, "dig-m1", "id-m1", "tok-m1", fChurn, "10.0.1.0", mobileProfile, now.Add(5*time.Minute))
 	if err != nil || churn != 1 {
 		t.Fatalf("expected churn=1 under mobile profile, got %d, err=%v", churn, err)
 	}
 }
 
-func TestTwinProbation(t *testing.T) {
-	ctx := context.Background()
+func TestTwinProbationMultiRecoveryAndBaselineIsolation(t *testing.T) {
+	ctx := t.Context()
 	s := memory.New()
 	tOrig := time.Date(2026, 12, 10, 10, 0, 0, 0, time.UTC)
 	tRec := time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC)
 
-	if err := s.MarkRecovered(ctx, "a.com", "dev1", tRec); err != nil {
-		t.Fatalf("MarkRecovered: %v", err)
+	// Establish baseline fingerprint for dev1 (A).
+	fA := makeFeatures("orig-a")
+	if _, err := s.StoreFingerprint(ctx, "a.com", "dev1", "id-dev1", "tok-orig", fA, "1.2.3.0", nil, tOrig); err != nil {
+		t.Fatalf("StoreFingerprint A: %v", err)
 	}
 
-	// Before original appears, recovered token is not yet twinned.
-	twin, err := s.CheckTwin(ctx, "a.com", "dev1", tRec, tRec.Add(time.Minute))
-	if err != nil || twin {
-		t.Fatalf("expected twin=false before original appears, got %v, err=%v", twin, err)
+	// B and C recover dev1 in the SAME second with distinct credential digests.
+	expires := tRec.Add(opentivec.DefaultDeviceLifetime)
+	if err := s.MarkRecovered(ctx, "a.com", "dev1", "tok-b", tRec, expires); err != nil {
+		t.Fatalf("MarkRecovered B: %v", err)
+	}
+	if err := s.MarkRecovered(ctx, "a.com", "dev1", "tok-c", tRec, expires); err != nil {
+		t.Fatalf("MarkRecovered C: %v", err)
 	}
 
-	// Original browser shows up with older token: marks twinned, returns false for itself.
-	twin, err = s.CheckTwin(ctx, "a.com", "dev1", tOrig, tRec.Add(2*time.Minute))
-	if err != nil || twin {
-		t.Fatalf("expected twin=false for original browser, got %v, err=%v", twin, err)
+	// B reports drifted probation fingerprint (low-weight display features changed).
+	fB := makeFeatures("orig-a")
+	fB["sc"] = "drifted-sc"
+	fB["sa"] = "drifted-sa"
+	fB["lg"] = "drifted-lg"
+	if _, inProb, err := s.StoreFingerprintWithStatus(ctx, "a.com", "dev1", "id-dev1", "tok-b", fB, "1.2.3.0", nil, tRec); err != nil || !inProb {
+		t.Fatalf("StoreFingerprintWithStatus probation B: expected inProb=true, got %v, err=%v", inProb, err)
+	}
+	if _, inProbOrig, err := s.StoreFingerprintWithStatus(ctx, "a.com", "dev1", "id-dev1", "tok-orig", fA, "1.2.3.0", nil, tRec); err != nil || inProbOrig {
+		t.Fatalf("StoreFingerprintWithStatus original A: expected inProb=false, got %v, err=%v", inProbOrig, err)
 	}
 
-	// Now recovered copy returns true.
-	twin, err = s.CheckTwin(ctx, "a.com", "dev1", tRec, tRec.Add(3*time.Minute))
-	if err != nil || !twin {
-		t.Fatalf("expected twin=true for recovered copy, got %v, err=%v", twin, err)
+	// Confirmed baseline MUST remain A's unpolluted fingerprint, not B's probation observation.
+	match, err := s.RecoverFingerprint(ctx, "a.com", fA, "1.2.3.0", nil, nil, tRec.Add(10*time.Second))
+	if err != nil || match.ID != "id-dev1" || match.Candidate["sc"] != fA["sc"] {
+		t.Fatalf("expected baseline Candidate to remain fA (got sc=%q, want %q)", match.Candidate["sc"], fA["sc"])
 	}
 
-	// After 7-day probation expires, returns false.
-	twin, err = s.CheckTwin(ctx, "a.com", "dev1", tRec, tRec.Add(8*24*time.Hour))
-	if err != nil || twin {
-		t.Fatalf("expected twin=false after 7d probation, got %v, err=%v", twin, err)
+	// Without original A returning, B accesses again -> proves B is still active while C recovered later -> C is marked conflicted!
+	twinB, err := s.CheckTwin(ctx, "a.com", "dev1", "tok-b", tRec, tRec.Add(time.Minute))
+	if err != nil || twinB {
+		t.Fatalf("expected twin=false for B before A returns, got %v, err=%v", twinB, err)
+	}
+	twinC, err := s.CheckTwin(ctx, "a.com", "dev1", "tok-c", tRec, tRec.Add(2*time.Minute))
+	if err != nil || !twinC {
+		t.Fatalf("expected twin=true for contending C after B stayed active, got %v, err=%v", twinC, err)
+	}
+
+	// Now original browser A shows up with older token: marks B conflicted too, returns false for A itself.
+	twinA, err := s.CheckTwin(ctx, "a.com", "dev1", "tok-orig", tOrig, tRec.Add(3*time.Minute))
+	if err != nil || twinA {
+		t.Fatalf("expected twin=false for original browser A, got %v, err=%v", twinA, err)
+	}
+	twinBAfterA, err := s.CheckTwin(ctx, "a.com", "dev1", "tok-b", tRec, tRec.Add(4*time.Minute))
+	if err != nil || !twinBAfterA {
+		t.Fatalf("expected twin=true for B after original A returned, got %v, err=%v", twinBAfterA, err)
+	}
+
+	// After 7-day probation expires without split on another device dev2, observation promotes to baseline.
+	if _, err := s.StoreFingerprint(ctx, "a.com", "dev2", "id-dev2", "tok-2-orig", fA, "1.2.4.0", nil, tOrig); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.MarkRecovered(ctx, "a.com", "dev2", "tok-2-rec", tRec, expires); err != nil {
+		t.Fatal(err)
+	}
+	_, _ = s.StoreFingerprint(ctx, "a.com", "dev2", "id-dev2", "tok-2-rec", fB, "1.2.4.0", nil, tRec.Add(time.Hour))
+	// Still isolated during 7d probation:
+	mDuring, _ := s.RecoverFingerprint(ctx, "a.com", fA, "1.2.4.0", nil, nil, tRec.Add(2*time.Hour))
+	if mDuring.Candidate["sc"] != fA["sc"] {
+		t.Fatalf("expected baseline isolated during probation, got %q", mDuring.Candidate["sc"])
+	}
+	// After 8 days, probation expired unsplit -> new report promotes to baseline:
+	_, _ = s.StoreFingerprint(ctx, "a.com", "dev2", "id-dev2", "tok-2-rec", fB, "1.2.4.0", nil, tRec.Add(8*24*time.Hour))
+	mAfter, _ := s.RecoverFingerprint(ctx, "a.com", fB, "1.2.4.0", nil, nil, tRec.Add(8*24*time.Hour+time.Minute))
+	if mAfter.Candidate["sc"] != fB["sc"] {
+		t.Fatalf("expected baseline promoted after probation expiry, got %q", mAfter.Candidate["sc"])
+	}
+}
+
+func TestRecoveryCapacityAndConflictLifetime(t *testing.T) {
+	ctx := t.Context()
+	s := memory.New()
+	issued := time.Unix(1700000000, 0)
+	expires := issued.Add(12 * 24 * time.Hour)
+	mark := func(tok string) error {
+		return s.MarkRecovered(ctx, "site", "dev", tok, issued, expires)
+	}
+	for i := range 16 {
+		if err := mark(fmt.Sprint(i)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := mark("overflow"); !errors.Is(err, opentivec.ErrRecoveryCapacity) {
+		t.Fatalf("17th registration returned %v", err)
+	}
+	if _, err := s.CheckTwin(ctx, "site", "dev", "original", issued.Add(-time.Minute), issued); err != nil {
+		t.Fatal(err)
+	}
+	if err := mark("0"); err != nil {
+		t.Fatal(err)
+	}
+	last := expires.Add(999 * time.Millisecond)
+	if twin, err := s.CheckTwin(ctx, "site", "dev", "0", issued, last); err != nil || !twin {
+		t.Fatalf("oldest conflict lost before credential expired: twin=%v err=%v", twin, err)
+	}
+	if _, isolated, err := s.StoreFingerprintWithStatus(ctx, "site", "dev", "id", "0", makeFeatures("late"), "", nil, last); err != nil || !isolated {
+		t.Fatalf("late conflicted report entered the baseline: isolated=%v err=%v", isolated, err)
+	}
+	if err := s.MarkRecovered(ctx, "site", "dev", "new", last, last.Add(time.Hour)); !errors.Is(err, opentivec.ErrRecoveryCapacity) {
+		t.Fatalf("last valid second freed a capacity slot: %v", err)
+	}
+	if err := s.MarkRecovered(ctx, "site", "dev", "new", expires.Add(time.Second), expires.Add(time.Hour)); err != nil {
+		t.Fatalf("expired credentials still consume capacity: %v", err)
 	}
 }
 

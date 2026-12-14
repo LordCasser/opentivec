@@ -275,14 +275,32 @@ func (c *TypeClassifier) Predict(v EVec128) Prediction {
 	}
 }
 
+// DefaultClassifierPriors returns the canonical 7-class EntityType label order and
+// calibrated zero-shot prior biases and weights over EVec128.
+func DefaultClassifierPriors() (
+	labels [numEntityTypes]EntityType,
+	bias [numEntityTypes]float32,
+	weights [numEntityTypes][Dim128]float32,
+) {
+	c := NewTypeClassifier()
+	return entityTypes, c.bias, c.weights
+}
+
 // Train performs one online SGD update on cross-entropy loss with L2 weight decay.
 // Unknown labels or non-positive learning rates are ignored.
+//
+// Deprecated: Online in-process classifier mutation mixes inference and training.
+// Train offline via train.TrainClassifier (or cmd/otv-train classifier) and serve read-only
+// artifacts via infer.Classifier instead.
 func (c *TypeClassifier) Train(v EVec128, label EntityType, lr float32) {
 	c.TrainWeighted(v, label, lr, 1.0)
 }
 
 // TrainWeighted performs a sample-weighted online SGD update on cross-entropy loss with L2 decay.
-// Use sampleWeight > 1 for minority classes when training on class-imbalanced traffic datasets.
+//
+// Deprecated: Online in-process classifier mutation mixes inference and training.
+// Train offline via train.TrainClassifier (or cmd/otv-train classifier) and serve read-only
+// artifacts via infer.Classifier instead.
 func (c *TypeClassifier) TrainWeighted(v EVec128, label EntityType, lr, sampleWeight float32) {
 	targetIdx := entityTypeIndex(label)
 	if targetIdx < 0 || lr <= 0 || sampleWeight <= 0 {
@@ -305,10 +323,10 @@ func (c *TypeClassifier) TrainWeighted(v EVec128, label EntityType, lr, sampleWe
 }
 
 type classifierJSON struct {
-	Version int                         `json:"version"`
-	Labels  [numEntityTypes]EntityType  `json:"labels"`
-	L2Reg   float32                     `json:"l2_reg"`
-	Bias    [numEntityTypes]float32     `json:"bias"`
+	Version int                             `json:"version"`
+	Labels  [numEntityTypes]EntityType      `json:"labels"`
+	L2Reg   float32                         `json:"l2_reg"`
+	Bias    [numEntityTypes]float32         `json:"bias"`
 	Weights [numEntityTypes][Dim128]float32 `json:"weights"`
 }
 

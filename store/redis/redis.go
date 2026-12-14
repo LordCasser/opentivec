@@ -14,6 +14,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"maps"
 	"slices"
 	"strconv"
 	"strings"
@@ -26,21 +27,22 @@ import (
 )
 
 const (
-	defaultPrefix         = "otv:"
-	defaultReleaseSegment = "release"
-	defaultTimeout        = 150 * time.Millisecond
-	historyWindow    = 7 * 24 * time.Hour
-	maxBan           = 7 * 24 * time.Hour
-	minBanMs         = int64(1000)
-	releaseTTL       = 10 * time.Minute
-	maxEdges         = 64
-	fingerprintTTL   = 30 * 24 * time.Hour
-	networkTTL       = 7 * 24 * time.Hour
-	churnWindow      = 24 * time.Hour
-	maxPerNetwork    = 200
-	maxCandidates    = 64
-	twinWatch        = 7 * 24 * time.Hour
-	maxEgressTracked = 64
+	defaultPrefix          = "otv:"
+	defaultReleaseSegment  = "release"
+	defaultTimeout         = 150 * time.Millisecond
+	historyWindow          = 7 * 24 * time.Hour
+	maxBan                 = 7 * 24 * time.Hour
+	minBanMs               = int64(1000)
+	releaseTTL             = 10 * time.Minute
+	maxEdges               = 64
+	fingerprintTTL         = 30 * 24 * time.Hour
+	networkTTL             = 7 * 24 * time.Hour
+	churnWindow            = 24 * time.Hour
+	maxPerNetwork          = 200
+	maxCandidates          = 64
+	twinWatch              = 7 * 24 * time.Hour
+	maxProbationsPerDevice = 16
+	maxEgressTracked       = 64
 )
 
 var _ opentivec.Store = (*Store)(nil)
@@ -197,6 +199,10 @@ func (s *Store) fpKey(owner, deviceDigest string) string {
 	return s.prefix + "dev:fp:" + s.tag(owner+":"+deviceDigest)
 }
 
+func (s *Store) probFPKey(owner, deviceDigest, tokenDigest string) string {
+	return s.prefix + "dev:pfp:" + s.tag(owner+":"+deviceDigest) + ":" + tokenDigest
+}
+
 func (s *Store) netKey(owner, network string) string {
 	return s.prefix + "dev:net:" + s.tag(owner+":"+network)
 }
@@ -205,8 +211,12 @@ func (s *Store) churnKey(owner, deviceDigest string) string {
 	return s.prefix + "dev:churn:" + s.tag(owner+":"+deviceDigest)
 }
 
+func (s *Store) probChurnKey(owner, deviceDigest, tokenDigest string) string {
+	return s.prefix + "dev:pchurn:" + s.tag(owner+":"+deviceDigest) + ":" + tokenDigest
+}
+
 func (s *Store) recKey(owner, deviceDigest string) string {
-	return s.prefix + "dev:rec:" + s.tag(owner+":"+deviceDigest)
+	return s.prefix + "dev:probation:" + s.tag(owner+":"+deviceDigest)
 }
 
 func (s *Store) egressDevKey(owner, ipDigest string) string {
@@ -762,12 +772,21 @@ func (s *Store) Linked(ctx context.Context, owner string, ids []opentivec.Identi
 }
 
 // StoreFingerprint saves a device's feature map and network observation.
-func (s *Store) StoreFingerprint(ctx context.Context, owner, deviceDigest, deviceID string, features fingerprint.Features, network string, matcher fingerprint.Matcher, now time.Time) (int, error) {
+// While tokenDigest is under active recovery probation on deviceDigest, observations are
+// isolated to that credential so the device's confirmed baseline fingerprint is preserved.
+func (s *Store) StoreFingerprint(ctx context.Context, owner, deviceDigest, deviceID, tokenDigest string, features fingerprint.Features, network string, matcher fingerprint.Matcher, now time.Time) (int, error) {
+	churn, _, err := s.StoreFingerprintWithStatus(ctx, owner, deviceDigest, deviceID, tokenDigest, features, network, matcher, now)
+	return churn, err
+}
+
+// StoreFingerprintWithStatus saves a device's feature map and reports both the 24h churn count
+// and whether tokenDigest is currently isolated under active recovery probation.
+func (s *Store) StoreFingerprintWithStatus(ctx context.Context, owner, deviceDigest, deviceID, tokenDigest string, features fingerprint.Features, network string, matcher fingerprint.Matcher, now time.Time) (int, bool, error) {
 	if s.client == nil {
-		return 0, opentivec.ErrStoreUnavailable
+		return 0, false, opentivec.ErrStoreUnavailable
 	}
 	if deviceDigest == "" || len(features) == 0 {
-		return 0, nil
+		return 0, false, nil
 	}
 	if matcher == nil {
 		matcher = fingerprint.DefaultBrowserProfile()
@@ -775,10 +794,57 @@ func (s *Store) StoreFingerprint(ctx context.Context, owner, deviceDigest, devic
 	ctx, cancel := s.withTimeout(ctx)
 	defer cancel()
 
+	fpk := s.fpKey(owner, deviceDigest)
+	if tokenDigest != "" {
+		isolated, err := probationScript.Run(ctx, s.client, []string{s.recKey(owner, deviceDigest)},
+			"status", tokenDigest, now.Unix(), int64(twinWatch/time.Second)).Bool()
+		if err != nil {
+			return 0, false, err
+		}
+		if isolated {
+			pfpk := s.probFPKey(owner, deviceDigest, tokenDigest)
+			prevFields, err := s.client.HGetAll(ctx, pfpk).Result()
+			if err != nil {
+				return 0, false, err
+			}
+			if len(prevFields) == 0 {
+				prevFields, err = s.client.HGetAll(ctx, fpk).Result()
+				if err != nil {
+					return 0, false, err
+				}
+				delete(prevFields, "_id")
+			}
+			churn := 0
+			if len(prevFields) > 0 && matcher.Churned(fingerprint.Features(prevFields), features) {
+				pck := s.probChurnKey(owner, deviceDigest, tokenDigest)
+				c, err := s.client.Incr(ctx, pck).Result()
+				if err != nil {
+					return 0, false, err
+				}
+				if err := s.client.Expire(ctx, pck, churnWindow).Err(); err != nil {
+					return 0, false, err
+				}
+				churn = int(c)
+			}
+			pValues := make(map[string]any, len(features))
+			for code, digest := range features {
+				pValues[code] = digest
+			}
+			pipe := s.client.Pipeline()
+			pipe.Del(ctx, pfpk)
+			pipe.HSet(ctx, pfpk, pValues)
+			pipe.Expire(ctx, pfpk, twinWatch)
+			if _, err := pipe.Exec(ctx); err != nil {
+				return 0, false, err
+			}
+			return churn, true, nil
+		}
+	}
+
 	churn := 0
-	prevFields, err := s.client.HGetAll(ctx, s.fpKey(owner, deviceDigest)).Result()
+	prevFields, err := s.client.HGetAll(ctx, fpk).Result()
 	if err != nil {
-		return 0, err
+		return 0, false, err
 	}
 	if len(prevFields) > 0 {
 		delete(prevFields, "_id")
@@ -786,10 +852,10 @@ func (s *Store) StoreFingerprint(ctx context.Context, owner, deviceDigest, devic
 			ck := s.churnKey(owner, deviceDigest)
 			c, err := s.client.Incr(ctx, ck).Result()
 			if err != nil {
-				return 0, err
+				return 0, false, err
 			}
 			if err := s.client.Expire(ctx, ck, churnWindow).Err(); err != nil {
-				return 0, err
+				return 0, false, err
 			}
 			churn = int(c)
 		}
@@ -801,7 +867,6 @@ func (s *Store) StoreFingerprint(ctx context.Context, owner, deviceDigest, devic
 		values[code] = digest
 	}
 
-	fpk := s.fpKey(owner, deviceDigest)
 	pipe := s.client.Pipeline()
 	pipe.Del(ctx, fpk)
 	pipe.HSet(ctx, fpk, values)
@@ -813,13 +878,13 @@ func (s *Store) StoreFingerprint(ctx context.Context, owner, deviceDigest, devic
 		pipe.Expire(ctx, nk, networkTTL)
 	}
 	if _, err := pipe.Exec(ctx); err != nil {
-		return 0, err
+		return 0, false, err
 	}
-	return churn, nil
+	return churn, false, nil
 }
 
 // RecoverFingerprint searches accountDevices and recent devices on network (last 7 days)
-// for a unique match against features.
+// for a unique match against confirmed baseline features.
 func (s *Store) RecoverFingerprint(ctx context.Context, owner string, features fingerprint.Features, network string, accountDevices []string, matcher fingerprint.Matcher, now time.Time) (opentivec.RecoverMatch, error) {
 	if s.client == nil {
 		return opentivec.RecoverMatch{}, opentivec.ErrStoreUnavailable
@@ -880,43 +945,108 @@ func (s *Store) RecoverFingerprint(ctx context.Context, owner string, features f
 		}
 		id := fields["_id"]
 		delete(fields, "_id")
-		if id == "" || id == match.ID || !matcher.Same(fingerprint.Features(fields), features) {
+		candidateFeats := fingerprint.Features(fields)
+		if id == "" || id == match.ID || !matcher.Same(candidateFeats, features) {
 			continue
 		}
 		if match.ID != "" {
 			return opentivec.RecoverMatch{}, nil
 		}
 		match = opentivec.RecoverMatch{
-			ID:      id,
-			Device:  unique[i],
-			Account: slices.Contains(accountDevices, unique[i]),
+			ID:        id,
+			Device:    unique[i],
+			Account:   slices.Contains(accountDevices, unique[i]),
+			Candidate: maps.Clone(candidateFeats),
 		}
 	}
 	return match, nil
 }
 
-// MarkRecovered places a recovered device identity on 7-day twin probation.
-func (s *Store) MarkRecovered(ctx context.Context, owner, deviceDigest string, issued time.Time) error {
+// Each device has a bounded hash of token -> sequence|issued|expires|conflict.
+// Execute registration and conflict marking on the same Redis key so concurrent
+// clients cannot reuse sequence numbers, overfill the hash or undo a conflict.
+var probationScript = goredis.NewScript(`
+local key = KEYS[1]
+local op, token = ARGV[1], ARGV[2]
+local now, watch = tonumber(ARGV[3]), tonumber(ARGV[4])
+
+local function active(raw)
+    if not raw then return nil end
+    local seq, issued, expires, twin = raw:match('^(%d+)|(%-?%d+)|(%-?%d+)|([01])$')
+    if not seq then error('invalid probation entry') end
+    issued, expires = tonumber(issued), tonumber(expires)
+    if now > expires or (twin == '0' and now >= issued + watch) then return nil end
+    return {seq=tonumber(seq), issued=issued, expires=expires, twin=twin=='1'}
+end
+
+if op == 'status' then
+    return active(redis.call('HGET', key, token)) and 1 or 0
+end
+
+local fields = redis.call('HGETALL', key)
+local entries, count, lastSeq, lastExpiry = {}, 0, 0, 0
+for i = 1, #fields, 2 do
+    local tok = fields[i]
+    local entry = active(fields[i+1])
+    if entry then
+        entries[tok] = entry
+        count = count + 1
+        lastSeq = math.max(lastSeq, entry.seq)
+        lastExpiry = math.max(lastExpiry, entry.expires)
+    else
+        redis.call('HDEL', key, tok)
+    end
+end
+
+local self = entries[token]
+if op == 'mark' then
+    if self then return 1 end
+    if count >= tonumber(ARGV[6]) then return 0 end
+    local expires = tonumber(ARGV[5])
+    redis.call('HSET', key, token, (lastSeq+1)..'|'..now..'|'..expires..'|0')
+    -- A shorter-lived credential must not shorten another token's conflict record.
+    redis.call('EXPIRE', key, math.max(lastExpiry, expires) - now + 1)
+    return 1
+end
+
+if self and self.twin then return 1 end
+local issued = tonumber(ARGV[5])
+for tok, entry in pairs(entries) do
+    local newer = self and entry.seq > self.seq
+    if not self then
+        if token == '' and issued == entry.issued then return entry.twin and 1 or 0 end
+        newer = issued <= entry.issued
+    end
+    if newer and not entry.twin then
+        redis.call('HSET', key, tok, entry.seq..'|'..entry.issued..'|'..entry.expires..'|1')
+    end
+end
+return 0
+`)
+
+// MarkRecovered registers a recovered credential without displacing an existing one.
+func (s *Store) MarkRecovered(ctx context.Context, owner, deviceDigest, tokenDigest string, issued, expiresAt time.Time) error {
 	if s.client == nil {
 		return opentivec.ErrStoreUnavailable
 	}
-	if deviceDigest == "" {
+	if deviceDigest == "" || tokenDigest == "" {
 		return nil
 	}
 	ctx, cancel := s.withTimeout(ctx)
 	defer cancel()
-
-	key := s.recKey(owner, deviceDigest)
-	pipe := s.client.TxPipeline()
-	pipe.Del(ctx, key)
-	pipe.HSet(ctx, key, "at", issued.Unix())
-	pipe.Expire(ctx, key, twinWatch)
-	_, err := pipe.Exec(ctx)
-	return err
+	ok, err := probationScript.Run(ctx, s.client, []string{s.recKey(owner, deviceDigest)},
+		"mark", tokenDigest, issued.Unix(), int64(twinWatch/time.Second), expiresAt.Unix(), maxProbationsPerDevice).Bool()
+	if err != nil {
+		return err
+	}
+	if !ok {
+		return opentivec.ErrRecoveryCapacity
+	}
+	return nil
 }
 
-// CheckTwin reports whether a token issued at issued is a twin copy handed out by recovery.
-func (s *Store) CheckTwin(ctx context.Context, owner, deviceDigest string, issued time.Time, now time.Time) (bool, error) {
+// CheckTwin reports whether a credential conflicts with an older established or recovering credential.
+func (s *Store) CheckTwin(ctx context.Context, owner, deviceDigest, tokenDigest string, issued time.Time, now time.Time) (bool, error) {
 	if s.client == nil {
 		return false, opentivec.ErrStoreUnavailable
 	}
@@ -925,37 +1055,8 @@ func (s *Store) CheckTwin(ctx context.Context, owner, deviceDigest string, issue
 	}
 	ctx, cancel := s.withTimeout(ctx)
 	defer cancel()
-
-	key := s.recKey(owner, deviceDigest)
-	fields, err := s.client.HGetAll(ctx, key).Result()
-	if err != nil {
-		return false, err
-	}
-	if fields["at"] == "" {
-		return false, nil
-	}
-	at, err := strconv.ParseInt(fields["at"], 10, 64)
-	if err != nil {
-		return false, nil
-	}
-	if !now.Before(time.Unix(at, 0).Add(twinWatch)) {
-		return false, nil
-	}
-
-	issuedSec := issued.Unix()
-	switch {
-	case issuedSec < at:
-		if fields["twin"] == "" {
-			if err := s.client.HSet(ctx, key, "twin", "1").Err(); err != nil {
-				return false, err
-			}
-		}
-		return false, nil
-	case issuedSec == at:
-		return fields["twin"] != "", nil
-	default:
-		return false, nil
-	}
+	return probationScript.Run(ctx, s.client, []string{s.recKey(owner, deviceDigest)},
+		"check", tokenDigest, now.Unix(), int64(twinWatch/time.Second), issued.Unix()).Bool()
 }
 
 // RecordEgressDevice records an established device using ipDigest under owner within window.

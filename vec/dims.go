@@ -47,16 +47,16 @@ const (
 	DimHeaderBrowserCompleteness = 27
 
 	// Group 1C [28..39]: Passive TCP/JA4T & TLS/JA4 & cross-layer (whitebox)
-	DimHasTCPCtx               = 28
-	DimTCPOSWindows            = 29
-	DimTCPOSLinux              = 30
-	DimTCPOSMacOSiOS           = 31
-	DimTCPTTLDistance          = 32
-	DimHasTLSCtx               = 33
-	DimTLSVersionScore         = 34
-	DimTLSALPNH2H3             = 35
-	DimTLSCipherCountNorm      = 36
-	DimTLSExtCountNorm         = 37
+	DimHasTCPCtx                = 28
+	DimTCPOSWindows             = 29
+	DimTCPOSLinux               = 30
+	DimTCPOSMacOSiOS            = 31
+	DimTCPTTLDistance           = 32
+	DimHasTLSCtx                = 33
+	DimTLSVersionScore          = 34
+	DimTLSALPNH2H3              = 35
+	DimTLSCipherCountNorm       = 36
+	DimTLSExtCountNorm          = 37
 	DimCrossLayerHeaderMismatch = 38
 	DimCrossLayerTLSTCPMismatch = 39
 
@@ -75,22 +75,22 @@ const (
 	DimTransportL7Sketch15 = 63
 
 	// Group 2A [64..79]: Browser & identity context (whitebox)
-	DimHasBrowserCtx        = 64
-	DimFPCoverageRatio      = 65
-	DimFPStableCoverage     = 66
-	DimFPMissingGraphics    = 67
-	DimFPMissingAudio       = 68
-	DimFPMissingFonts       = 69
-	DimFPMissingHardware    = 70
-	DimFPMissingIntlTZ      = 71
-	DimFPLocaleTZMismatch   = 72
-	DimHasDeviceCookie      = 73
-	DimDeviceAgeNorm        = 74
-	DimHasLocalCopyRestore  = 75
-	DimHasVerifiedSubject   = 76
-	DimIsSharedNetwork      = 77
-	DimIsBusyEgress         = 78
-	DimIsTwinSplit          = 79
+	DimHasBrowserCtx       = 64
+	DimFPCoverageRatio     = 65
+	DimFPStableCoverage    = 66
+	DimFPMissingGraphics   = 67
+	DimFPMissingAudio      = 68
+	DimFPMissingFonts      = 69
+	DimFPMissingHardware   = 70
+	DimFPMissingIntlTZ     = 71
+	DimFPLocaleTZMismatch  = 72
+	DimHasDeviceCookie     = 73
+	DimDeviceAgeNorm       = 74
+	DimHasLocalCopyRestore = 75
+	DimHasVerifiedSubject  = 76
+	DimIsSharedNetwork     = 77
+	DimIsBusyEgress        = 78
+	DimIsTwinSplit         = 79
 
 	// Group 2B [80..95]: Deep Anti-FP & behavior/graph risk primitives (whitebox)
 	DimAntiFPCanvasNoise        = 80

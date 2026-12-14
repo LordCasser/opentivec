@@ -10,9 +10,21 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/yaklang/opentivec/fingerprint"
+	"github.com/yaklang/opentivec/infer"
+	"github.com/yaklang/opentivec/telemetry"
+)
+
+// Device identity acquisition sources for EnsureDeviceClaims and telemetry.
+const (
+	SourceCookie    = "cookie"
+	SourceRestore   = "restore"
+	SourceRecover   = "recover"
+	SourceFresh     = "fresh"
+	SourceTwinSplit = "twin_split"
 )
 
 const (
@@ -65,9 +77,12 @@ type Config struct {
 	// Defaults to 3.
 	ChurnLimit int
 
-	SubjectResolver  SubjectResolver
-	SessionResolver  SessionResolver
-	TenantResolver   TenantResolver
+	SubjectResolver SubjectResolver
+	SessionResolver SessionResolver
+	// TenantResolver should return a trusted tenant ID. An unset resolver or
+	// empty result uses the request host as owner. Restrict hosts and ports
+	// at the gateway, including for site-scoped bans on known tenants.
+	TenantResolver        TenantResolver
 	ClientIPResolver      ClientIPResolver
 	JA4Resolver           JA4Resolver
 	H2FingerprintResolver H2FingerprintResolver
@@ -84,12 +99,25 @@ type Config struct {
 	// Trust configures fail-closed entity trust scoring (strong identities only; IP/weak signals stay TrustNone).
 	Trust TrustConfig
 
+	// Matcher configures an immutable read-only infer.Matcher built offline.
+	// When set and FingerprintProfile is nil, Engine adopts Matcher.Profile() as its
+	// authoritative profile; if FingerprintProfile is also set and conflicts, NewEngine returns an error.
+	Matcher *infer.Matcher
 	// FingerprintProfile configures feature parsing and default weighted matching.
-	// Defaults to fingerprint.DefaultBrowserProfile().
+	// Defaults to Matcher.Profile() when Matcher is set, or fingerprint.DefaultBrowserProfile().
 	FingerprintProfile *fingerprint.Profile
-	// FingerprintMatcher overrides fingerprint equivalence and churn checks.
-	// Defaults to FingerprintProfile.
+	// Deprecated: Use Matcher (*infer.Matcher) or FingerprintProfile (*fingerprint.Profile).
+	// Only *infer.Matcher and *fingerprint.Profile values are accepted; arbitrary wrapper types
+	// are rejected so Engine maintains a single authoritative executing Matcher identity.
 	FingerprintMatcher fingerprint.Matcher
+	// RiskScorer optionally attaches an immutable advisory infer.RiskScorer to Evaluate.
+	// Risk scores are strictly advisory and never auto-ban or grant trust.
+	RiskScorer *infer.RiskScorer
+	// Classifier optionally attaches an immutable read-only infer.Classifier to Engine.Models().
+	Classifier *infer.Classifier
+	// Telemetry receives privacy-preserving lifecycle events (finger, recover, twin_split, decision, ban, lift)
+	// for offline dataset construction and model training.
+	Telemetry telemetry.Sink
 	// SpreadPolicy configures co-occurrence link recording and ban spreading rules.
 	// Defaults to DefaultSpreadPolicy().
 	SpreadPolicy *SpreadPolicy
@@ -102,7 +130,7 @@ type Config struct {
 	// AllowedClientSignals adds extra allowed anomaly signal names on top of the built-in AllowedClientSignals.
 	AllowedClientSignals map[string]bool
 
-	// Optional lifecycle observation hooks (e.g. for adaptive online learning).
+	// Optional lifecycle observation hooks.
 	OnFingerprint func(ctx context.Context, owner, deviceDigest string, features fingerprint.Features, churn int)
 	OnTwinSplit   func(ctx context.Context, owner, oldDigest, newDigest string)
 	OnBan         func(ctx context.Context, ban Ban, entityID string, ids []Identifier)
@@ -130,28 +158,35 @@ type Engine struct {
 	busyEgressDeviceAge  time.Duration
 	churnLimit           int
 
-	subjectResolver    SubjectResolver
-	sessionResolver    SessionResolver
-	tenantResolver     TenantResolver
+	subjectResolver       SubjectResolver
+	sessionResolver       SessionResolver
+	tenantResolver        TenantResolver
 	clientIPResolver      ClientIPResolver
 	ja4Resolver           JA4Resolver
 	h2FingerprintResolver H2FingerprintResolver
 	signalHandler         SignalHandler
-	enableHeaderChecks bool
-	enableCadenceCheck bool
-	trustCfg           TrustConfig
-	fpProfile         *fingerprint.Profile
-	fpMatcher         fingerprint.Matcher
-	spreadPolicy      SpreadPolicy
-	idExtractors      []IdentifierExtractor
-	exemptFunc        ExemptFunc
-	sharedClassifiers []SharedNetworkClassifier
-	allowedSignals    map[string]bool
-	onFingerprint     func(ctx context.Context, owner, deviceDigest string, features fingerprint.Features, churn int)
-	onTwinSplit       func(ctx context.Context, owner, oldDigest, newDigest string)
-	onBan             func(ctx context.Context, ban Ban, entityID string, ids []Identifier)
-	onLift            func(ctx context.Context, scope, entityID string)
-	nowFn             func() time.Time
+	enableHeaderChecks    bool
+	enableCadenceCheck    bool
+	trustCfg              TrustConfig
+	fpProfile             *fingerprint.Profile
+	models                atomic.Pointer[ModelSnapshot]
+	telemetrySinks        atomic.Pointer[[]telemetrySinkEntry]
+	telemetrySinkSeq      atomic.Uint64
+	telemetryBoot         string
+	telemetrySeq          atomic.Uint64
+	modelMu               sync.Mutex
+	modelHistory          []*ModelSnapshot
+	blockedDigests        map[string]bool
+	spreadPolicy          SpreadPolicy
+	idExtractors          []IdentifierExtractor
+	exemptFunc            ExemptFunc
+	sharedClassifiers     []SharedNetworkClassifier
+	allowedSignals        map[string]bool
+	onFingerprint         func(ctx context.Context, owner, deviceDigest string, features fingerprint.Features, churn int)
+	onTwinSplit           func(ctx context.Context, owner, oldDigest, newDigest string)
+	onBan                 func(ctx context.Context, ban Ban, entityID string, ids []Identifier)
+	onLift                func(ctx context.Context, scope, entityID string)
+	nowFn                 func() time.Time
 
 	linkCache   ttlCache
 	egressCache ttlCache
@@ -211,14 +246,59 @@ func NewEngine(cfg Config) (*Engine, error) {
 		cookieSecure = &v
 	}
 
-	fpProfile := cfg.FingerprintProfile
+	var fpProfile *fingerprint.Profile
+	if cfg.FingerprintProfile != nil {
+		fpProfile = normalizeEngineProfile(cfg.FingerprintProfile)
+	}
+	initMatcher := cfg.Matcher
+	if cfg.FingerprintMatcher != nil {
+		switch fm := cfg.FingerprintMatcher.(type) {
+		case *infer.Matcher:
+			if fm != nil {
+				if initMatcher != nil && initMatcher.Digest() != fm.Digest() {
+					return nil, errors.New("opentivec: FingerprintMatcher conflicts with Matcher")
+				}
+				initMatcher = fm
+			}
+		case *fingerprint.Profile:
+			if fm != nil {
+				if initMatcher != nil {
+					return nil, errors.New("opentivec: FingerprintMatcher conflicts with Matcher")
+				}
+				normP := normalizeEngineProfile(fm)
+				if fpProfile != nil && !infer.SameBaseProfile(fpProfile, normP) {
+					return nil, ErrIncompatibleProfile
+				}
+				if fpProfile == nil {
+					fpProfile = normP
+				}
+				pm, err := infer.NewMatcher(infer.MatcherModel{Profile: *fpProfile, Learned: false})
+				if err != nil {
+					return nil, err
+				}
+				initMatcher = pm
+			}
+		default:
+			return nil, errors.New("opentivec: FingerprintMatcher must be *infer.Matcher or *fingerprint.Profile")
+		}
+	}
+	if initMatcher != nil {
+		matcherProfile := initMatcher.Profile()
+		if fpProfile != nil && !infer.SameBaseProfile(fpProfile, matcherProfile) {
+			return nil, ErrIncompatibleProfile
+		}
+		if fpProfile == nil {
+			fpProfile = normalizeEngineProfile(matcherProfile)
+		}
+	}
 	if fpProfile == nil {
 		fpProfile = fingerprint.DefaultBrowserProfile()
 	}
-	fpMatcher := cfg.FingerprintMatcher
-	if fpMatcher == nil {
-		fpMatcher = fpProfile
+	if len(fpProfile.Weights) == 0 {
+		return nil, errors.New("opentivec: FingerprintProfile has no active features")
 	}
+	fpProfile = cloneFingerprintProfile(fpProfile)
+	initMatcherDigest := initMatcher.Digest()
 	spreadPolicy := DefaultSpreadPolicy()
 	if cfg.SpreadPolicy != nil {
 		spreadPolicy = cloneSpreadPolicy(*cfg.SpreadPolicy)
@@ -242,50 +322,78 @@ func NewEngine(cfg Config) (*Engine, error) {
 		}
 	}
 
-	return &Engine{
-		secret:               cfg.Secret,
-		store:                cfg.Store,
-		cookieName:           cookieName,
-		cookieDomains:        slices.Clone(cfg.CookieDomains),
-		cookieSecure:         cookieSecure,
-		deviceLifetime:       lifetime,
-		localCopyEnabled:     localCopy,
-		sharedPrefixes:       ParseCIDRs(cfg.SharedCIDRs),
-		privateIPsIndividual: cfg.PrivateIPsIndividual,
-		tenantScopeBan:       cfg.TenantScopeBan,
-		busyEgressThreshold:  busyThreshold,
-		busyEgressWindow:     busyWindow,
-		busyEgressDeviceAge:  busyAge,
-		churnLimit:           churnLimit,
-		subjectResolver:      cfg.SubjectResolver,
-		sessionResolver:      cfg.SessionResolver,
-		tenantResolver:       cfg.TenantResolver,
+	eng := &Engine{
+		secret:                cfg.Secret,
+		store:                 cfg.Store,
+		cookieName:            cookieName,
+		cookieDomains:         slices.Clone(cfg.CookieDomains),
+		cookieSecure:          cookieSecure,
+		deviceLifetime:        lifetime,
+		localCopyEnabled:      localCopy,
+		sharedPrefixes:        ParseCIDRs(cfg.SharedCIDRs),
+		privateIPsIndividual:  cfg.PrivateIPsIndividual,
+		tenantScopeBan:        cfg.TenantScopeBan,
+		busyEgressThreshold:   busyThreshold,
+		busyEgressWindow:      busyWindow,
+		busyEgressDeviceAge:   busyAge,
+		churnLimit:            churnLimit,
+		subjectResolver:       cfg.SubjectResolver,
+		sessionResolver:       cfg.SessionResolver,
+		tenantResolver:        cfg.TenantResolver,
 		clientIPResolver:      cfg.ClientIPResolver,
 		ja4Resolver:           cfg.JA4Resolver,
 		h2FingerprintResolver: cfg.H2FingerprintResolver,
 		signalHandler:         cfg.SignalHandler,
 		resolver:              NewEntityResolver(cfg.Resolver),
-		enableHeaderChecks:   enableHeaderChecks,
-		enableCadenceCheck:   cfg.EnableCadenceCheck,
-		trustCfg:             cfg.Trust.normalized(),
-		fpProfile:            fpProfile,
-		fpMatcher:            fpMatcher,
-		spreadPolicy:         spreadPolicy,
-		idExtractors:         idExtractors,
-		exemptFunc:           cfg.ExemptFunc,
-		sharedClassifiers:    sharedClassifiers,
-		allowedSignals:       allowedSignals,
-		onFingerprint:        cfg.OnFingerprint,
-		onTwinSplit:          cfg.OnTwinSplit,
-		onBan:                cfg.OnBan,
-		onLift:               cfg.OnLift,
-		nowFn:                nowFn,
-	}, nil
+		enableHeaderChecks:    enableHeaderChecks,
+		enableCadenceCheck:    cfg.EnableCadenceCheck,
+		trustCfg:              cfg.Trust.normalized(),
+		fpProfile:             fpProfile,
+		telemetryBoot:         NewTokenID()[:16],
+		blockedDigests:        make(map[string]bool),
+		spreadPolicy:          spreadPolicy,
+		idExtractors:          idExtractors,
+		exemptFunc:            cfg.ExemptFunc,
+		sharedClassifiers:     sharedClassifiers,
+		allowedSignals:        allowedSignals,
+		onFingerprint:         cfg.OnFingerprint,
+		onTwinSplit:           cfg.OnTwinSplit,
+		onBan:                 cfg.OnBan,
+		onLift:                cfg.OnLift,
+		nowFn:                 nowFn,
+	}
+	initSnap := &ModelSnapshot{
+		Generation:       1,
+		UpdatedAt:        nowFn(),
+		Matcher:          initMatcher,
+		MatcherDigest:    initMatcherDigest,
+		RiskScorer:       cfg.RiskScorer,
+		RiskDigest:       cfg.RiskScorer.Digest(),
+		Classifier:       cfg.Classifier,
+		ClassifierDigest: cfg.Classifier.Digest(),
+		baseProfile:      cloneFingerprintProfile(fpProfile),
+	}
+	eng.models.Store(initSnap)
+	if cfg.Telemetry != nil {
+		sinks := []telemetrySinkEntry{{id: eng.telemetrySinkSeq.Add(1), sink: cfg.Telemetry}}
+		eng.telemetrySinks.Store(&sinks)
+	}
+	return eng, nil
 }
 
 // LocalCopyEnabled reports whether the browser should retain a localStorage/IndexedDB copy of its device token.
 func (e *Engine) LocalCopyEnabled() bool {
 	return e.localCopyEnabled
+}
+
+// FingerprintProfile returns a defensive copy of the engine's frozen base fingerprint profile.
+func (e *Engine) FingerprintProfile() *fingerprint.Profile {
+	return cloneFingerprintProfile(e.fpProfile)
+}
+
+// AllowedSignals returns a copy of the allowed client-reported anomaly signal names.
+func (e *Engine) AllowedSignals() map[string]bool {
+	return maps.Clone(e.allowedSignals)
 }
 
 // FingerprintScope returns the tenant/site scope used to re-hash browser feature digests.
@@ -302,12 +410,15 @@ func (e *Engine) ParseFingerprint(raw string, r *http.Request) fingerprint.Featu
 // and twin splitting, and records co-occurrence links and busy-egress observations.
 func (e *Engine) Evaluate(w http.ResponseWriter, r *http.Request) (Decision, error) {
 	ctx := r.Context()
+	snap := e.loadModels(ctx)
 	now := e.now()
 	ip := e.clientIP(r)
 	tenant := e.tenant(r)
 	subject := e.subject(r)
 	session := e.session(r)
-	_, deviceID, issued := e.requestDeviceIdentity(r, now)
+	_, claims, hasClaims := e.requestDeviceClaims(r, now)
+	deviceID := claims.DeviceID
+	issued := claims.IssuedAt
 
 	ids := e.buildIdentifiers(r, subject, deviceID, session, ip)
 	owner := Owner(r.Host, tenant)
@@ -345,21 +456,26 @@ func (e *Engine) Evaluate(w http.ResponseWriter, r *http.Request) (Decision, err
 				dec.Allowed = true
 				dec.Exempt = true
 				dec.ExemptReason = reason
-				dec.Trust = AssessTrust(TrustInput{ActiveBan: true, Signals: dec.Signals}, e.trustCfg)
-				return dec, nil
 			}
 		}
-		if deviceID != "" && !issued.IsZero() && e.isTwinCopy(ctx, owner, deviceID, issued, now) {
-			if _, nextID := e.splitTwin(w, r, deviceID, now); nextID != "" {
-				dec.TwinSplit = true
-				dec.DeviceID = nextID
-			}
+	}
+	// An ordinary request can be the only evidence that the original
+	// credential is still in use. Observe it even when no ban matched.
+	if hasClaims && e.isTwinCopy(ctx, owner, claims, now) {
+		if _, next := e.splitTwin(w, r, claims, now); next.DeviceID != "" {
+			dec.TwinSplit = true
+			dec.DeviceID = next.DeviceID
+			dec.DeviceIssued = next.IssuedAt
 		}
-		dec.Trust = AssessTrust(TrustInput{ActiveBan: true, TwinSplit: dec.TwinSplit, Signals: dec.Signals}, e.trustCfg)
+	}
+	if len(hits) > 0 || dec.TwinSplit {
+		dec.Trust = AssessTrust(TrustInput{ActiveBan: len(hits) > 0, TwinSplit: dec.TwinSplit, Signals: dec.Signals}, e.trustCfg)
+		e.finalizeDecisionRiskAndTelemetry(ctx, owner, claims, snap, now, &dec)
 		return dec, nil
 	}
 
 	dec.Trust = e.assessRequestTrust(ctx, r.Host, tenant, subject, deviceID, issued, dec.Signals, now)
+	e.finalizeDecisionRiskAndTelemetry(ctx, owner, claims, snap, now, &dec)
 
 	if len(ids) > 0 {
 		e.recordObservations(ctx, owner, ids, issued, sharedReason, now)
@@ -437,17 +553,46 @@ func (e *Engine) BanIdentifiers(ctx context.Context, ban Ban, ids []Identifier, 
 	all := dedupIdentifiers(ids, linked)
 	banIDs := BuildBanIdentifiers(all, sharedIP, busyEgress, ttl)
 	entityID, err := e.store.PutBan(ctx, ban, banIDs, now)
-	if err == nil && entityID != "" && e.onBan != nil {
-		e.onBan(ctx, ban, entityID, banIDs)
+	if err == nil && entityID != "" {
+		e.emitTelemetry(ctx, now, owner, telemetry.KindBan, func(ev *telemetry.Event) {
+			ev.Ban = &telemetry.BanEvent{
+				Scope:       ban.Scope(),
+				EntityID:    entityID,
+				Source:      ban.Source,
+				Reason:      ban.Reason,
+				Identifiers: toTelemetryRefs(banIDs),
+			}
+		})
+		if e.onBan != nil {
+			e.onBan(ctx, ban, entityID, banIDs)
+		}
 	}
 	return entityID, err
 }
 
 // LiftEntity lifts a ban entity and clears its associated state.
+// Routine lifts emit a non-false-positive lift telemetry event; use LiftEntityWithReason
+// when marking a confirmed false positive for offline model training.
 func (e *Engine) LiftEntity(ctx context.Context, scope, entityID string) error {
-	err := e.store.LiftEntity(ctx, scope, entityID, e.now())
-	if err == nil && e.onLift != nil {
-		e.onLift(ctx, scope, entityID)
+	return e.LiftEntityWithReason(ctx, scope, entityID, "", false)
+}
+
+// LiftEntityWithReason lifts a ban entity with an explicit reason and false-positive flag.
+func (e *Engine) LiftEntityWithReason(ctx context.Context, scope, entityID, reason string, falsePositive bool) error {
+	now := e.now()
+	err := e.store.LiftEntity(ctx, scope, entityID, now)
+	if err == nil {
+		e.emitTelemetry(ctx, now, scope, telemetry.KindLift, func(ev *telemetry.Event) {
+			ev.Lift = &telemetry.LiftEvent{
+				Scope:         scope,
+				EntityID:      entityID,
+				Reason:        reason,
+				FalsePositive: falsePositive,
+			}
+		})
+		if e.onLift != nil {
+			e.onLift(ctx, scope, entityID)
+		}
 	}
 	return err
 }
@@ -460,45 +605,113 @@ func (e *Engine) ListBans(ctx context.Context, scope string) ([]BanRecord, error
 // EnsureDevice guarantees the browser has a valid device identity cookie and returns (token, deviceID).
 // Priority: valid cookie -> valid restoreToken -> unique fingerprint recovery -> fresh random device ID.
 func (e *Engine) EnsureDevice(w http.ResponseWriter, r *http.Request, restoreToken string, features fingerprint.Features) (token, deviceID string) {
+	tok, claims, _ := e.EnsureDeviceClaims(w, r, restoreToken, features)
+	return tok, claims.DeviceID
+}
+
+// EnsureDeviceClaims guarantees the browser has a valid device identity cookie and returns
+// the encoded token, decoded DeviceTokenClaims, and identity acquisition source.
+func (e *Engine) EnsureDeviceClaims(w http.ResponseWriter, r *http.Request, restoreToken string, features fingerprint.Features) (token string, claims DeviceTokenClaims, source string) {
+	return e.ensureDeviceClaimsWithSnap(w, r, restoreToken, features, e.loadModels(r.Context()))
+}
+
+func (e *Engine) ensureDeviceClaimsWithSnap(w http.ResponseWriter, r *http.Request, restoreToken string, features fingerprint.Features, snap *ModelSnapshot) (token string, claims DeviceTokenClaims, source string) {
 	ctx := r.Context()
 	now := e.now()
 	owner := Owner(r.Host, e.tenant(r))
 
-	if tok, id, issued := e.requestDeviceIdentity(r, now); id != "" {
-		if e.isTwinCopy(ctx, owner, id, issued, now) {
-			return e.splitTwin(w, r, id, now)
+	if tok, c, ok := e.requestDeviceClaims(r, now); ok {
+		if e.isTwinCopy(ctx, owner, c, now) {
+			newTok, newClaims := e.splitTwin(w, r, c, now)
+			return newTok, newClaims, SourceTwinSplit
 		}
 		if domain := MatchCookieDomain(r.Host, e.cookieDomains); domain != "" {
-			if openedID, _ := OpenDeviceToken(e.secret, domain, tok, e.deviceLifetime, now); openedID == "" {
-				return e.issueDevice(w, r, id, "", now), id
+			if _, domainOK := OpenDeviceTokenClaims(e.secret, domain, tok, e.deviceLifetime, now); !domainOK {
+				newTok, sealed := e.issueDeviceClaims(w, r, c, "", now)
+				return newTok, sealed, SourceCookie
 			}
 		}
-		return tok, id
+		return tok, c, SourceCookie
 	}
 
-	if id, issued := e.openRequestDeviceToken(r, restoreToken, now); id != "" {
-		if e.isTwinCopy(ctx, owner, id, issued, now) {
-			return e.splitTwin(w, r, id, now)
+	if c, ok := e.openRequestDeviceClaims(r, restoreToken, now); ok {
+		if e.isTwinCopy(ctx, owner, c, now) {
+			newTok, newClaims := e.splitTwin(w, r, c, now)
+			return newTok, newClaims, SourceTwinSplit
 		}
-		return e.issueDevice(w, r, id, restoreToken, now), id
+		targetScope := SiteScope(r.Host)
+		if domain := MatchCookieDomain(r.Host, e.cookieDomains); domain != "" {
+			targetScope = domain
+		}
+		if _, targetOK := OpenDeviceTokenClaims(e.secret, targetScope, restoreToken, e.deviceLifetime, now); targetOK {
+			tok, sealed := e.issueDeviceClaims(w, r, c, restoreToken, now)
+			return tok, sealed, SourceRestore
+		}
+		tok, sealed := e.issueDeviceClaims(w, r, c, "", now)
+		return tok, sealed, SourceRestore
 	}
 
-	if id := e.recoverDevice(ctx, r, owner, features, now); len(id) == deviceIDHexLen {
-		tok := e.issueDevice(w, r, id, "", now)
-		if _, issued := e.openRequestDeviceToken(r, tok, now); !issued.IsZero() {
-			_ = e.store.MarkRecovered(ctx, owner, IdentityDigest(e.secret, KindDevice, id), issued)
+	fpMatcher := e.fpProfileMatcher(snap)
+	if match := e.recoverDeviceMatch(ctx, r, owner, features, fpMatcher, now); len(match.ID) == deviceIDHexLen {
+		// Seal first but do not expose the recovered credential until the
+		// store can isolate its observations from the confirmed baseline.
+		tok, sealed := e.issueDeviceClaims(nil, r, DeviceTokenClaims{
+			DeviceID:  match.ID,
+			IssuedAt:  now,
+			ExpiresAt: now.Add(e.deviceLifetime),
+		}, "", now)
+		devDigest := IdentityDigest(e.secret, KindDevice, match.ID)
+		tokDigest := e.tokenDigest(sealed.TokenID)
+		if tok != "" && e.store.MarkRecovered(ctx, owner, devDigest, tokDigest, sealed.IssuedAt, sealed.ExpiresAt) == nil {
+			e.issueDeviceClaims(w, r, sealed, tok, now)
+			e.emitTelemetry(ctx, now, owner, telemetry.KindRecover, func(ev *telemetry.Event) {
+				ev.Recover = &telemetry.RecoverEvent{
+					DeviceDigest: devDigest,
+					TokenDigest:  tokDigest,
+					Candidate:    maps.Clone(match.Candidate),
+					Current:      maps.Clone(features),
+					Account:      match.Account,
+				}
+			})
+			return tok, sealed, SourceRecover
 		}
-		return tok, id
 	}
 
 	id := NewDeviceID()
-	return e.issueDevice(w, r, id, "", now), id
+	tok, sealed := e.issueDeviceClaims(w, r, DeviceTokenClaims{
+		DeviceID:  id,
+		IssuedAt:  now,
+		ExpiresAt: now.Add(e.deviceLifetime),
+	}, "", now)
+	return tok, sealed, SourceFresh
 }
 
-// RecordFingerprint stores a device's feature map and fires SignalFingerprintChurn when churn reaches ChurnLimit.
+// RecordFingerprint records an observation for the signed device cookie on r.
+// Use ProcessFingerReport when issuing or recovering a credential on this request.
 func (e *Engine) RecordFingerprint(ctx context.Context, r *http.Request, deviceID string, features fingerprint.Features) (int, error) {
 	if deviceID == "" || len(features) == 0 {
 		return 0, nil
+	}
+	_, claims, ok := e.requestDeviceClaims(r, e.now())
+	if !ok || claims.DeviceID != deviceID {
+		return 0, errors.New("opentivec: RecordFingerprint requires a matching request cookie, use ProcessFingerReport for a new credential")
+	}
+	return e.RecordFingerprintClaims(ctx, r, claims, SourceCookie, features)
+}
+
+// RecordFingerprintClaims stores a device's feature map scoped to its credential instance
+// and fires SignalFingerprintChurn when churn reaches ChurnLimit.
+func (e *Engine) RecordFingerprintClaims(ctx context.Context, r *http.Request, claims DeviceTokenClaims, source string, features fingerprint.Features) (int, error) {
+	return e.recordFingerprintClaimsWithSnap(ctx, r, claims, source, features, e.loadModels(ctx))
+}
+
+func (e *Engine) recordFingerprintClaimsWithSnap(ctx context.Context, r *http.Request, claims DeviceTokenClaims, source string, features fingerprint.Features, snap *ModelSnapshot) (int, error) {
+	deviceID := claims.DeviceID
+	if deviceID == "" || len(features) == 0 {
+		return 0, nil
+	}
+	if claims.TokenID == "" {
+		return 0, errors.New("opentivec: fingerprint observation requires a credential instance")
 	}
 	now := e.now()
 	tenant := e.tenant(r)
@@ -511,10 +724,34 @@ func (e *Engine) RecordFingerprint(ctx context.Context, r *http.Request, deviceI
 	}
 
 	deviceDigest := IdentityDigest(e.secret, KindDevice, deviceID)
-	churn, err := e.store.StoreFingerprint(ctx, owner, deviceDigest, deviceID, features, network, e.fpMatcher, now)
+	tokDigest := e.tokenDigest(claims.TokenID)
+	fpMatcher := e.fpProfileMatcher(snap)
+	var (
+		churn     int
+		probation bool
+		err       error
+	)
+	if ps, ok := e.store.(ProbationFingerprintStore); ok {
+		churn, probation, err = ps.StoreFingerprintWithStatus(ctx, owner, deviceDigest, deviceID, tokDigest, features, network, fpMatcher, now)
+	} else {
+		churn, err = e.store.StoreFingerprint(ctx, owner, deviceDigest, deviceID, tokDigest, features, network, fpMatcher, now)
+	}
 	if err != nil {
 		return 0, err
 	}
+	if source == SourceRecover {
+		probation = true
+	}
+	e.emitTelemetry(ctx, now, owner, telemetry.KindFinger, func(ev *telemetry.Event) {
+		ev.Finger = &telemetry.FingerEvent{
+			DeviceDigest: deviceDigest,
+			TokenDigest:  tokDigest,
+			Source:       source,
+			Probation:    probation,
+			Features:     maps.Clone(features),
+			Churn:        churn,
+		}
+	})
 	if e.onFingerprint != nil {
 		e.onFingerprint(ctx, owner, deviceDigest, features, churn)
 	}
@@ -531,6 +768,13 @@ func (e *Engine) RecordFingerprint(ctx context.Context, r *http.Request, deviceI
 		})
 	}
 	return churn, nil
+}
+
+func (e *Engine) fpProfileMatcher(snap *ModelSnapshot) fingerprint.Matcher {
+	if snap != nil && snap.Matcher != nil {
+		return snap.Matcher
+	}
+	return cloneFingerprintProfile(e.fpProfile)
 }
 
 // ReportSignal validates a client-reported anomaly against allowed signals and dispatches it to SignalHandler.
@@ -669,26 +913,38 @@ func (e *Engine) session(r *http.Request) string {
 	return ""
 }
 
-func (e *Engine) openRequestDeviceToken(r *http.Request, token string, now time.Time) (string, time.Time) {
+func (e *Engine) openRequestDeviceClaims(r *http.Request, token string, now time.Time) (DeviceTokenClaims, bool) {
 	if token == "" {
-		return "", time.Time{}
+		return DeviceTokenClaims{}, false
 	}
-	if id, issued := OpenDeviceToken(e.secret, SiteScope(r.Host), token, e.deviceLifetime, now); id != "" {
-		return id, issued
+	if c, ok := OpenDeviceTokenClaims(e.secret, SiteScope(r.Host), token, e.deviceLifetime, now); ok {
+		return c, true
 	}
 	if domain := MatchCookieDomain(r.Host, e.cookieDomains); domain != "" {
-		return OpenDeviceToken(e.secret, domain, token, e.deviceLifetime, now)
+		return OpenDeviceTokenClaims(e.secret, domain, token, e.deviceLifetime, now)
 	}
-	return "", time.Time{}
+	return DeviceTokenClaims{}, false
+}
+
+func (e *Engine) requestDeviceClaims(r *http.Request, now time.Time) (string, DeviceTokenClaims, bool) {
+	for _, cookie := range r.CookiesNamed(e.cookieName) {
+		if c, ok := e.openRequestDeviceClaims(r, cookie.Value, now); ok {
+			return cookie.Value, c, true
+		}
+	}
+	return "", DeviceTokenClaims{}, false
 }
 
 func (e *Engine) requestDeviceIdentity(r *http.Request, now time.Time) (string, string, time.Time) {
-	for _, cookie := range r.CookiesNamed(e.cookieName) {
-		if id, issued := e.openRequestDeviceToken(r, cookie.Value, now); id != "" {
-			return cookie.Value, id, issued
-		}
+	tok, c, ok := e.requestDeviceClaims(r, now)
+	if !ok {
+		return "", "", time.Time{}
 	}
-	return "", "", time.Time{}
+	return tok, c.DeviceID, c.IssuedAt
+}
+
+func (e *Engine) tokenDigest(tokenID string) string {
+	return TokenDigest(e.secret, tokenID)
 }
 
 func (e *Engine) buildIdentifiers(r *http.Request, subject, deviceID, sessionID, ip string) []Identifier {
@@ -770,23 +1026,153 @@ func (e *Engine) spareEstablishedDevices(busyEgress bool, deviceID string, issue
 	})
 }
 
-func (e *Engine) isTwinCopy(ctx context.Context, owner, deviceID string, issued, now time.Time) bool {
-	if issued.IsZero() {
+func (e *Engine) isTwinCopy(ctx context.Context, owner string, claims DeviceTokenClaims, now time.Time) bool {
+	if claims.DeviceID == "" || claims.IssuedAt.IsZero() {
 		return false
 	}
-	twin, err := e.store.CheckTwin(ctx, owner, IdentityDigest(e.secret, KindDevice, deviceID), issued, now)
+	twin, err := e.store.CheckTwin(ctx, owner, IdentityDigest(e.secret, KindDevice, claims.DeviceID), e.tokenDigest(claims.TokenID), claims.IssuedAt, now)
 	return err == nil && twin
 }
 
-func (e *Engine) splitTwin(w http.ResponseWriter, r *http.Request, oldDeviceID string, now time.Time) (string, string) {
+func (e *Engine) splitTwin(w http.ResponseWriter, r *http.Request, oldClaims DeviceTokenClaims, now time.Time) (string, DeviceTokenClaims) {
+	ctx := r.Context()
+	owner := Owner(r.Host, e.tenant(r))
 	nextID := NewDeviceID()
-	from := e.deviceIdentifier(oldDeviceID)
+	from := e.deviceIdentifier(oldClaims.DeviceID)
 	to := e.deviceIdentifier(nextID)
-	_ = e.store.InheritBan(r.Context(), r.Host, e.tenant(r), from, to, now)
+	_ = e.store.InheritBan(ctx, r.Host, e.tenant(r), from, to, now)
+	tok, newClaims := e.issueDeviceClaims(w, r, DeviceTokenClaims{
+		DeviceID:  nextID,
+		IssuedAt:  now,
+		ExpiresAt: now.Add(e.deviceLifetime),
+	}, "", now)
+	e.emitTelemetry(ctx, now, owner, telemetry.KindTwinSplit, func(ev *telemetry.Event) {
+		ev.TwinSplit = &telemetry.TwinSplitEvent{
+			OldDeviceDigest: from.Digest,
+			OldTokenDigest:  e.tokenDigest(oldClaims.TokenID),
+			NewDeviceDigest: to.Digest,
+			NewTokenDigest:  e.tokenDigest(newClaims.TokenID),
+		}
+	})
 	if e.onTwinSplit != nil {
-		e.onTwinSplit(r.Context(), Owner(r.Host, e.tenant(r)), from.Digest, to.Digest)
+		e.onTwinSplit(ctx, owner, from.Digest, to.Digest)
 	}
-	return e.issueDevice(w, r, nextID, "", now), nextID
+	return tok, newClaims
+}
+
+func (e *Engine) finalizeDecisionRiskAndTelemetry(ctx context.Context, owner string, claims DeviceTokenClaims, snap *ModelSnapshot, now time.Time, dec *Decision) {
+	var riskScorer *infer.RiskScorer
+	if snap != nil {
+		riskScorer = snap.RiskScorer
+	}
+	sinks := e.telemetrySinks.Load()
+	if riskScorer == nil && (sinks == nil || len(*sinks) == 0) {
+		return
+	}
+	riskIn, riskFeats := buildDecisionRisk(dec)
+	if riskScorer != nil {
+		dec.RiskScore, dec.RiskLearned = riskScorer.Score(riskIn)
+	}
+	if sinks != nil && len(*sinks) > 0 {
+		devDigest := ""
+		// Decision identifiers describe the incoming request. A replacement
+		// credential belongs to the twin_split event and subsequent requests.
+		if claims.DeviceID != "" {
+			devDigest = IdentityDigest(e.secret, KindDevice, claims.DeviceID)
+		}
+		e.emitTelemetry(ctx, now, owner, telemetry.KindDecision, func(ev *telemetry.Event) {
+			ev.Decision = &telemetry.DecisionEvent{
+				DeviceDigest: devDigest,
+				TokenDigest:  e.tokenDigest(claims.TokenID),
+				Identifiers:  toTelemetryRefs(dec.Identifiers),
+				Allowed:      dec.Allowed,
+				Exempt:       dec.Exempt,
+				SharedNet:    dec.SharedNetwork,
+				BusyEgress:   dec.BusyEgress,
+				Signals:      slices.Clone(dec.Signals),
+				Risk:         riskFeats,
+				RiskScore:    dec.RiskScore,
+			}
+		})
+	}
+}
+
+func buildDecisionRisk(dec *Decision) (infer.RiskInput, telemetry.RiskFeatures) {
+	var in infer.RiskInput
+	var tf telemetry.RiskFeatures
+	for _, id := range dec.Identifiers {
+		switch id.Kind {
+		case KindSubject:
+			in.LinkedAccounts++
+			tf.LinkedAccounts++
+		case KindIP:
+			in.LinkedIPs++
+			tf.LinkedIPs++
+		}
+	}
+	if dec.BusyEgress && dec.DeviceID == "" {
+		in.NewIdentityOnBusyIP = true
+		tf.NewIdentityOnBusyIP = true
+	}
+	if len(dec.Hits) > 0 {
+		in.PriorBans = len(dec.Hits)
+		tf.PriorBans = len(dec.Hits)
+	}
+	for _, sig := range dec.Signals {
+		switch sig {
+		case SignalCanvasNoise:
+			in.CanvasNoise, tf.CanvasNoise = true, true
+		case SignalEnvMismatch:
+			in.EnvMismatch, tf.EnvMismatch = true, true
+		case SignalWorkerMismatch:
+			in.WorkerMismatch, tf.WorkerMismatch = true, true
+		case SignalProtoTamper:
+			in.ProtoTamper, tf.ProtoTamper = true, true
+		case SignalHeaderMismatch:
+			in.HeaderMismatch, tf.HeaderMismatch = true, true
+		case SignalTLSMismatch:
+			in.TLSMismatch, tf.TLSMismatch = true, true
+		case SignalBotCadence:
+			in.BotCadence, tf.BotCadence = true, true
+		}
+	}
+	return in, tf
+}
+
+func toTelemetryRefs(ids []Identifier) []telemetry.DigestRef {
+	if len(ids) == 0 {
+		return nil
+	}
+	out := make([]telemetry.DigestRef, 0, len(ids))
+	for _, id := range ids {
+		if id.Kind == "" || id.Digest == "" {
+			continue
+		}
+		out = append(out, telemetry.DigestRef{
+			Kind:   id.Kind,
+			Digest: id.Digest,
+			Linked: id.Linked,
+		})
+	}
+	return out
+}
+
+func (e *Engine) emitTelemetry(ctx context.Context, now time.Time, owner string, kind telemetry.EventKind, build func(*telemetry.Event)) {
+	sinks := e.telemetrySinks.Load()
+	if sinks == nil || len(*sinks) == 0 {
+		return
+	}
+	ev := telemetry.Event{
+		Version: telemetry.CurrentVersion,
+		ID:      e.telemetryBoot + "-" + strconv.FormatUint(e.telemetrySeq.Add(1), 16),
+		Kind:    kind,
+		Time:    now,
+		Owner:   owner,
+	}
+	build(&ev)
+	for _, entry := range *sinks {
+		entry.sink.Emit(ctx, ev)
+	}
 }
 
 func (e *Engine) deviceIdentifier(deviceID string) Identifier {
@@ -794,16 +1180,24 @@ func (e *Engine) deviceIdentifier(deviceID string) Identifier {
 	return Identifier{Kind: KindDevice, Digest: d, Label: d[:8]}
 }
 
-func (e *Engine) issueDevice(w http.ResponseWriter, r *http.Request, deviceID, token string, now time.Time) string {
+func (e *Engine) issueDeviceClaims(w http.ResponseWriter, r *http.Request, claims DeviceTokenClaims, existingToken string, now time.Time) (string, DeviceTokenClaims) {
 	domain := MatchCookieDomain(r.Host, e.cookieDomains)
+	token := existingToken
+	sealed := claims
 	if token == "" {
 		key := SiteScope(r.Host)
 		if domain != "" {
 			key = domain
 		}
-		token = SealDeviceToken(e.secret, key, deviceID, now.Add(e.deviceLifetime))
+		if sealed.IssuedAt.IsZero() {
+			sealed.IssuedAt = now
+		}
+		if sealed.ExpiresAt.IsZero() {
+			sealed.ExpiresAt = now.Add(e.deviceLifetime)
+		}
+		token, sealed = SealDeviceTokenClaims(e.secret, key, sealed)
 		if token == "" {
-			return ""
+			return "", DeviceTokenClaims{}
 		}
 	}
 	if w != nil {
@@ -811,23 +1205,27 @@ func (e *Engine) issueDevice(w http.ResponseWriter, r *http.Request, deviceID, t
 		if e.cookieSecure != nil {
 			secure = *e.cookieSecure
 		}
+		maxAge := int(e.deviceLifetime.Seconds())
+		if !sealed.ExpiresAt.IsZero() && sealed.ExpiresAt.After(now) {
+			maxAge = int(sealed.ExpiresAt.Sub(now).Seconds())
+		}
 		http.SetCookie(w, &http.Cookie{
 			Name:     e.cookieName,
 			Value:    token,
 			Path:     "/",
 			Domain:   domain,
-			MaxAge:   int(e.deviceLifetime.Seconds()),
+			MaxAge:   maxAge,
 			HttpOnly: true,
 			Secure:   secure,
 			SameSite: http.SameSiteLaxMode,
 		})
 	}
-	return token
+	return token, sealed
 }
 
-func (e *Engine) recoverDevice(ctx context.Context, r *http.Request, owner string, features fingerprint.Features, now time.Time) string {
+func (e *Engine) recoverDeviceMatch(ctx context.Context, r *http.Request, owner string, features fingerprint.Features, fpMatcher fingerprint.Matcher, now time.Time) RecoverMatch {
 	if len(features) == 0 {
-		return ""
+		return RecoverMatch{}
 	}
 	var accountDevices []string
 	if subject := e.subject(r); subject != "" {
@@ -844,17 +1242,17 @@ func (e *Engine) recoverDevice(ctx context.Context, r *http.Request, owner strin
 	if ip := e.clientIP(r); ip != "" && e.sharedNetworkReason(ctx, r, owner, ip, now) == "" {
 		network = RecoveryNetwork(ip)
 	}
-	match, err := e.store.RecoverFingerprint(ctx, owner, features, network, accountDevices, e.fpMatcher, now)
+	match, err := e.store.RecoverFingerprint(ctx, owner, features, network, accountDevices, fpMatcher, now)
 	if err != nil || len(match.ID) != deviceIDHexLen {
-		return ""
+		return RecoverMatch{}
 	}
 	if !match.Account {
 		flagged, err := e.store.Flagged(ctx, r.Host, e.tenant(r), Identifier{Kind: KindDevice, Digest: match.Device}, now)
 		if err != nil || !flagged {
-			return ""
+			return RecoverMatch{}
 		}
 	}
-	return match.ID
+	return match
 }
 
 func (e *Engine) recordObservations(ctx context.Context, owner string, ids []Identifier, issued time.Time, sharedReason string, now time.Time) {

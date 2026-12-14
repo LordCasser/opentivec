@@ -1,0 +1,10 @@
+schema: spec-driven
+context: |
+  OpenTIVec (github.com/yaklang/opentivec) is a Go 1.24 library and browser SDK for multi-dimensional visitor entity identification, resilient banning, and shared-network protection.
+  The root Go module MUST remain zero-dependency; store/redis is maintained as an isolated nested module.
+  Raw fingerprints, raw device tokens, and raw user identifiers MUST NOT be persisted to storage or training telemetry.
+rules:
+  proposal:
+    - Clearly separate online runtime responsibilities from offline training responsibilities.
+  tasks:
+    - Each task group must include unit or integration test verification before moving to the next group.

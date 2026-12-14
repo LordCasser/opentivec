@@ -10,6 +10,8 @@ import (
 	"slices"
 	"strings"
 	"time"
+
+	"github.com/yaklang/opentivec/fingerprint"
 )
 
 // Identifier kinds ordered from strongest to weakest.
@@ -22,11 +24,11 @@ const (
 
 // Anti-fingerprint, cross-layer, and behavioral risk signal names.
 const (
-	SignalFingerprintChurn = "fingerprint_churn"
-	SignalCanvasNoise      = "canvas_noise"
-	SignalEnvMismatch      = "env_mismatch"
-	SignalWorkerMismatch   = "worker_mismatch"
-	SignalProtoTamper      = "proto_tamper"
+	SignalFingerprintChurn   = "fingerprint_churn"
+	SignalCanvasNoise        = "canvas_noise"
+	SignalEnvMismatch        = "env_mismatch"
+	SignalWorkerMismatch     = "worker_mismatch"
+	SignalProtoTamper        = "proto_tamper"
 	SignalHeaderMismatch     = "header_mismatch"
 	SignalTLSMismatch        = "tls_mismatch"
 	SignalBotCadence         = "bot_cadence"
@@ -95,22 +97,23 @@ type Hit struct {
 
 // RecoverMatch is a known device matched by fingerprint recovery.
 type RecoverMatch struct {
-	ID      string
-	Device  string // device digest
-	Account bool   // true if matched among the verified account's devices
+	ID        string
+	Device    string               // device digest
+	Account   bool                 // true if matched among the verified account's devices
+	Candidate fingerprint.Features // matched baseline fingerprint features
 }
 
 // Signal is an anti-fingerprint or environment risk signal observed on a device/visitor.
 type Signal struct {
-	Name        string
-	Host        string
-	Tenant      string
-	DeviceID    string
-	Subject     string
-	IP          string
-	Count       int
-	Detail      map[string]string
-	ObservedAt  time.Time
+	Name       string
+	Host       string
+	Tenant     string
+	DeviceID   string
+	Subject    string
+	IP         string
+	Count      int
+	Detail     map[string]string
+	ObservedAt time.Time
 }
 
 // Decision is the result of evaluating an incoming HTTP request.
@@ -131,6 +134,8 @@ type Decision struct {
 	TwinSplit     bool
 	ReleasedMs    int64
 	Signals       []string
+	RiskScore     float64
+	RiskLearned   bool
 	Trust         TrustAssessment
 	Entity        ResolvedEntity
 }

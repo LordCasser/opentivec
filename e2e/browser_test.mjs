@@ -281,9 +281,9 @@ async function adminSignals() {
   return res.json();
 }
 
-async function adminAdaptive() {
-  const res = await fetch(`${BASE_URL}/admin/adaptive`);
-  assert.equal(res.ok, true, `/admin/adaptive failed with status ${res.status}`);
+async function adminTelemetry() {
+  const res = await fetch(`${BASE_URL}/admin/telemetry`);
+  assert.equal(res.ok, true, `/admin/telemetry failed with status ${res.status}`);
   return res.json();
 }
 
@@ -653,18 +653,15 @@ async function main() {
       }
     });
 
-    // 12. Adaptive online learning: verify live observations, weight calibration, and risk separation
-    await runCase("12. Adaptive online model ingests browser observations and separates risk scores", async () => {
-      const state = await adminAdaptive();
-      assert.ok(state.weights && Object.keys(state.weights).length >= 24, "expected calibrated weights for all features");
-      assert.ok(state.snapshot && state.snapshot.tracker && state.snapshot.tracker.features, "expected serialized tracker snapshot");
-      assert.ok(state.snapshot.tracker.features.gl && state.snapshot.tracker.features.gl.total > 0, "expected tracker to have ingested real browser 'gl' samples");
-      assert.ok(state.snapshot.tracker.features.xp && state.snapshot.tracker.features.xp.total > 0, "expected tracker to have ingested custom 'xp' probe sample");
-      assert.ok(state.snapshot.matcher && state.snapshot.matcher.positives >= 0, "expected matcher state in snapshot");
-      assert.ok(
-        state.malicious_risk > state.benign_risk + 0.3,
-        `expected malicious_risk (${state.malicious_risk}) >> benign_risk (${state.benign_risk})`
-      );
+    // 12. Telemetry & read-only matcher: verify finger, recover, and twin_split events are recorded cleanly
+    await runCase("12. Read-only infer.Matcher and telemetry.Sink record finger, recover, and twin_split trajectories", async () => {
+      const state = await adminTelemetry();
+      assert.ok(state.count > 0 && Array.isArray(state.events), "expected recorded telemetry events");
+      assert.ok((state.kinds.finger || 0) >= 5, "expected finger events from prior browser visits");
+      assert.ok((state.kinds.recover || 0) >= 2, "expected recover events from storage-wiped recoveries");
+      assert.ok((state.kinds.twin_split || 0) >= 1, "expected twin_split event from Case 6");
+      const hasCustomXP = state.events.some((ev) => ev.finger && ev.finger.features && ev.finger.features.xp);
+      assert.ok(hasCustomXP, "expected Matcher.Profile() custom probe 'xp' in telemetry finger events");
     });
 
     // 13. Browser deep probes: main-thread Navigator.prototype.platform spoof without hooking Web Worker

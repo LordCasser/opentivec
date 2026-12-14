@@ -1,0 +1,258 @@
+package infer
+
+import (
+	"fmt"
+	"path/filepath"
+	"testing"
+
+	"github.com/yaklang/opentivec/fingerprint"
+	"github.com/yaklang/opentivec/vec"
+)
+
+func makeBrowserFP(seed string) fingerprint.Features {
+	out := make(fingerprint.Features, len(fingerprint.Weights))
+	for code := range fingerprint.Weights {
+		out[code] = fmt.Sprintf("%s-%s", seed, code)
+	}
+	return out
+}
+
+func TestMatcherProfileFallbackAndSaveLoadParity(t *testing.T) {
+	base := fingerprint.DefaultBrowserProfile()
+	mFallback, err := NewMatcher(MatcherModel{
+		Version: CurrentMatcherModelVersion,
+		Profile: *base,
+		Learned: false,
+	})
+	if err != nil {
+		t.Fatalf("NewMatcher fallback: %v", err)
+	}
+
+	a := makeBrowserFP("devA")
+	bSame := makeBrowserFP("devA")
+	bSame["sc"] = "screen-alt-1"
+	bSame["sa"] = "screen-alt-2"
+	cDiff := makeBrowserFP("devC")
+
+	if mFallback.Same(a, bSame) != base.Same(a, bSame) {
+		t.Fatal("expected uncalibrated fallback matcher to match base.Same on same device")
+	}
+	if mFallback.Same(a, cDiff) != base.Same(a, cDiff) {
+		t.Fatal("expected uncalibrated fallback matcher to match base.Same on different device")
+	}
+	if mFallback.Churned(a, cDiff) != base.Churned(a, cDiff) {
+		t.Fatal("expected uncalibrated fallback matcher to match base.Churned")
+	}
+
+	learnedModel := MatcherModel{
+		Version: CurrentMatcherModelVersion,
+		Profile: *base.WithFeatures(map[string]int{"xp": 3}),
+		FeatureWeights: map[string]float64{
+			"gl": 2.9,
+			"pf": 0.4,
+			"xp": 3.0,
+		},
+		Weights:        [MatcherDim]float64{4.2, 2.5, 0.8, 0.5, -3.5, 0.4},
+		Bias:           -3.1,
+		Threshold:      0.55,
+		ChurnThreshold: 0.25,
+		Learned:        true,
+	}
+	m1, err := NewMatcher(learnedModel)
+	if err != nil {
+		t.Fatalf("NewMatcher learned: %v", err)
+	}
+
+	path := filepath.Join(t.TempDir(), "matcher.json")
+	if err := SaveMatcher(path, m1.Model()); err != nil {
+		t.Fatalf("SaveMatcher: %v", err)
+	}
+	m2, err := LoadMatcher(path)
+	if err != nil {
+		t.Fatalf("LoadMatcher: %v", err)
+	}
+
+	a["xp"] = "custom-probe-a"
+	bSame["xp"] = "custom-probe-a"
+	cDiff["xp"] = "custom-probe-c"
+
+	p1, ok1 := m1.Probability(a, bSame)
+	p2, ok2 := m2.Probability(a, bSame)
+	if !ok1 || !ok2 || p1 != p2 || m1.Same(a, bSame) != m2.Same(a, bSame) {
+		t.Fatalf("loaded matcher parity mismatch on same pair: (%v, %v) vs (%v, %v)", p1, ok1, p2, ok2)
+	}
+	if m1.Same(a, cDiff) || m2.Same(a, cDiff) {
+		t.Fatal("expected distinct devices to be rejected by learned matcher")
+	}
+	if !CompatibleProfiles(m1.Profile(), m2.Profile()) {
+		t.Fatal("expected loaded profile to be compatible")
+	}
+	if CompatibleProfiles(base, m2.Profile()) {
+		t.Fatal("expected 24-feature base profile to be detected as incompatible with 25-feature model profile")
+	}
+	if _, err := NewMatcher(MatcherModel{FeatureSpace: "pair99.v9"}); err == nil {
+		t.Fatal("expected NewMatcher to reject mismatched FeatureSpace")
+	}
+}
+
+func TestRiskScorerValidationFallbackAndSaveLoad(t *testing.T) {
+	if _, err := NewRiskScorer(RiskModel{Learned: true, Weights: [RiskDim]float64{1: -10}}); err == nil {
+		t.Fatal("a risk signal must not lower a learned risk score")
+	}
+	if _, err := NewRiskScorer(RiskModel{FeatureSpace: "risk99.v9"}); err == nil {
+		t.Fatal("expected NewRiskScorer to reject unsupported FeatureSpace")
+	}
+
+	def := NewDefaultRiskScorer()
+	benign, learned := def.Score(RiskInput{})
+	malicious, _ := def.Score(RiskInput{
+		ChurnCount:          4,
+		CanvasNoise:         true,
+		ProtoTamper:         true,
+		HeaderMismatch:      true,
+		NewIdentityOnBusyIP: true,
+		PriorBans:           2,
+	})
+	if learned {
+		t.Fatal("expected default risk scorer Learned == false")
+	}
+	if malicious <= benign+0.4 {
+		t.Fatalf("expected heuristic malicious risk (%.3f) >> benign risk (%.3f)", malicious, benign)
+	}
+
+	custom := RiskModel{
+		Version:      CurrentRiskModelVersion,
+		FeatureSpace: RiskFeatureSpaceV1,
+		Weights:      [RiskDim]float64{2.0, 1.8, 1.5, 0.5, 0.3, 0.3, 1.2, 2.5, 1.5, 1.8, 1.4, 1.4, 1.2},
+		Bias:         -2.5,
+		Learned:      true,
+	}
+	path := filepath.Join(t.TempDir(), "risk.json")
+	if err := SaveRiskModel(path, custom); err != nil {
+		t.Fatalf("SaveRiskModel: %v", err)
+	}
+	loaded, err := LoadRiskScorer(path)
+	if err != nil {
+		t.Fatalf("LoadRiskScorer: %v", err)
+	}
+	if !loaded.Learned() {
+		t.Fatal("expected loaded risk scorer Learned() == true")
+	}
+	s1, ok1 := loaded.Score(RiskInput{CanvasNoise: true, ProtoTamper: true})
+	if !ok1 || s1 <= 0.5 {
+		t.Fatalf("expected elevated learned risk score, got %.3f (learned=%v)", s1, ok1)
+	}
+}
+
+func TestDefaultClassifierArtifactKeepsPriors(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "classifier.json")
+	if err := SaveClassifier(path, ClassifierModel{}); err != nil {
+		t.Fatal(err)
+	}
+	loaded, err := LoadClassifier(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if loaded.Digest() != NewDefaultClassifier().Digest() {
+		t.Fatal("saving a default classifier changed its parameters")
+	}
+	if err := SaveClassifier(path, ClassifierModel{Learned: true}); err == nil {
+		t.Fatal("missing class labels were silently filled in for a learned classifier")
+	}
+}
+
+func TestClassifierValidationZeroAllocAndSaveLoad(t *testing.T) {
+	if _, err := NewClassifier(ClassifierModel{FeatureSpace: "evec64.v1"}); err == nil {
+		t.Fatal("expected NewClassifier to reject unsupported FeatureSpace")
+	}
+
+	def := NewDefaultClassifier()
+	var scannerVec vec.EVec128
+	scannerVec[vec.DimHasUA] = 1
+	scannerVec[vec.DimUAIsScanner] = 1
+
+	lbl, conf := def.PredictLabel(scannerVec)
+	if lbl != vec.TypeScanner || conf < 0.8 {
+		t.Fatalf("expected TypeScanner from default classifier, got %s (%.3f)", lbl, conf)
+	}
+
+	allocs := testing.AllocsPerRun(100, func() {
+		_, _ = def.PredictLabel(scannerVec)
+	})
+	if allocs != 0 {
+		t.Fatalf("expected 0 allocs on Classifier.PredictLabel, got %v", allocs)
+	}
+
+	path := filepath.Join(t.TempDir(), "classifier.json")
+	m := def.Model()
+	m.Learned = true
+	if err := SaveClassifier(path, m); err != nil {
+		t.Fatalf("SaveClassifier: %v", err)
+	}
+	loaded, err := LoadClassifier(path)
+	if err != nil {
+		t.Fatalf("LoadClassifier: %v", err)
+	}
+	if !loaded.Learned() {
+		t.Fatal("expected loaded classifier Learned() == true")
+	}
+	lbl2, conf2 := loaded.PredictLabel(scannerVec)
+	if lbl2 != lbl || conf2 != conf {
+		t.Fatalf("loaded classifier parity mismatch: (%s, %v) vs (%s, %v)", lbl2, conf2, lbl, conf)
+	}
+	if loaded.Digest() == "" || loaded.Digest() == def.Digest() {
+		t.Fatal("expected distinct non-empty digest when Learned changes")
+	}
+}
+
+func TestSameBaseProfileAndDeterministicModelDigests(t *testing.T) {
+	base := fingerprint.DefaultBrowserProfile()
+	alteredStable := fingerprint.DefaultBrowserProfile()
+	alteredStable.StableWeight = 4
+
+	if !CompatibleProfiles(base, alteredStable) {
+		t.Fatal("expected parse-level CompatibleProfiles to remain true when only StableWeight changes")
+	}
+	if SameBaseProfile(base, alteredStable) {
+		t.Fatal("expected SameBaseProfile to reject StableWeight change (3 -> 4)")
+	}
+
+	alteredBaseWeight := fingerprint.DefaultBrowserProfile()
+	alteredBaseWeight.Weights["gl"] = 2
+	if SameBaseProfile(base, alteredBaseWeight) {
+		t.Fatal("expected SameBaseProfile to reject base integer weight modification")
+	}
+	if !SameBaseProfile(base, fingerprint.DefaultBrowserProfile()) {
+		t.Fatal("expected identical default profiles to pass SameBaseProfile")
+	}
+
+	mA, err := NewMatcher(MatcherModel{
+		Profile:        *base,
+		FeatureWeights: map[string]float64{"gl": 2.8, "cv": 1.7},
+		Weights:        [MatcherDim]float64{3.1, 2.0, 0.5, 0.2, -2.1, 0.1},
+		Bias:           -2.0,
+		Learned:        true,
+	})
+	if err != nil {
+		t.Fatalf("NewMatcher A: %v", err)
+	}
+	mB, err := NewMatcher(MatcherModel{
+		Profile:        *base,
+		FeatureWeights: map[string]float64{"cv": 1.7, "gl": 2.8},
+		Weights:        [MatcherDim]float64{3.1, 2.0, 0.5, 0.2, -2.1, 0.1},
+		Bias:           -2.0,
+		Learned:        true,
+	})
+	if err != nil {
+		t.Fatalf("NewMatcher B: %v", err)
+	}
+	if mA.Digest() == "" || mA.Digest() != mB.Digest() {
+		t.Fatalf("expected deterministic map-order-independent Matcher.Digest, got %s vs %s", mA.Digest(), mB.Digest())
+	}
+
+	r1 := NewDefaultRiskScorer()
+	r2 := NewDefaultRiskScorer()
+	if r1.Digest() == "" || r1.Digest() != r2.Digest() {
+		t.Fatalf("expected deterministic RiskScorer.Digest, got %s vs %s", r1.Digest(), r2.Digest())
+	}
+}

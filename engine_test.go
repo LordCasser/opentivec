@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/yaklang/opentivec/fingerprint"
+	"github.com/yaklang/opentivec/telemetry"
 )
 
 type linkCall struct {
@@ -52,6 +53,7 @@ type stubStore struct {
 	lastRecoverMatcher fingerprint.Matcher
 
 	recoverResult    RecoverMatch
+	markErr          error
 	markedRecovered  []string
 	twinResult       bool
 	busyEgress       bool
@@ -102,7 +104,7 @@ func (s *stubStore) Linked(_ context.Context, _ string, _ []Identifier, spreads 
 	return s.linkedResult, nil
 }
 
-func (s *stubStore) StoreFingerprint(_ context.Context, _, _, _ string, _ fingerprint.Features, network string, matcher fingerprint.Matcher, _ time.Time) (int, error) {
+func (s *stubStore) StoreFingerprint(_ context.Context, _, _, _, _ string, _ fingerprint.Features, network string, matcher fingerprint.Matcher, _ time.Time) (int, error) {
 	s.storedFPs++
 	s.lastStoredNetwork = network
 	s.lastStoreMatcher = matcher
@@ -114,12 +116,12 @@ func (s *stubStore) RecoverFingerprint(_ context.Context, _ string, _ fingerprin
 	return s.recoverResult, nil
 }
 
-func (s *stubStore) MarkRecovered(_ context.Context, _, deviceDigest string, _ time.Time) error {
-	s.markedRecovered = append(s.markedRecovered, deviceDigest)
-	return nil
+func (s *stubStore) MarkRecovered(_ context.Context, _, deviceDigest, tokenDigest string, _, _ time.Time) error {
+	s.markedRecovered = append(s.markedRecovered, deviceDigest+":"+tokenDigest)
+	return s.markErr
 }
 
-func (s *stubStore) CheckTwin(_ context.Context, _, _ string, _, _ time.Time) (bool, error) {
+func (s *stubStore) CheckTwin(_ context.Context, _, _, _ string, _, _ time.Time) (bool, error) {
 	return s.twinResult, nil
 }
 
@@ -244,10 +246,20 @@ func TestEvaluateTwinSplitOnBan(t *testing.T) {
 		hits:       []Hit{{Entity: "ent-ban", Source: "waf", Left: time.Hour, Created: now.Add(-time.Minute), MatchedKind: KindDevice}},
 		twinResult: true,
 	}
+	var split *telemetry.TwinSplitEvent
+	var request *telemetry.DecisionEvent
 	eng, err := NewEngine(Config{
 		Secret: "secret",
 		Store:  st,
 		Now:    func() time.Time { return now },
+		Telemetry: telemetry.SinkFunc(func(_ context.Context, ev telemetry.Event) {
+			if ev.TwinSplit != nil {
+				split = ev.TwinSplit
+			}
+			if ev.Decision != nil {
+				request = ev.Decision
+			}
+		}),
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -268,6 +280,9 @@ func TestEvaluateTwinSplitOnBan(t *testing.T) {
 	}
 	if !dec.TwinSplit || dec.DeviceID == "" || dec.DeviceID == oldDev {
 		t.Fatalf("expected twin split with new deviceID, got %+v", dec)
+	}
+	if split == nil || request == nil || request.DeviceDigest != split.OldDeviceDigest || request.TokenDigest != split.OldTokenDigest {
+		t.Fatalf("request attributed to the replacement credential: split=%+v decision=%+v", split, request)
 	}
 	if len(st.inheritCalls) != 1 {
 		t.Fatalf("expected 1 InheritBan call, got %d", len(st.inheritCalls))
@@ -457,6 +472,32 @@ func TestEnsureDevicePriorityAndRecovery(t *testing.T) {
 	}
 }
 
+func TestRecoveryRegistrationFailureIssuesOnlyFreshCredential(t *testing.T) {
+	for _, cause := range []error{ErrStoreUnavailable, ErrRecoveryCapacity} {
+		st := &stubStore{markErr: cause, recoverResult: RecoverMatch{ID: NewDeviceID(), Account: true}}
+		var events []telemetry.Event
+		eng, err := NewEngine(Config{
+			Secret: "secret", Store: st,
+			Telemetry: telemetry.SinkFunc(func(_ context.Context, ev telemetry.Event) { events = append(events, ev) }),
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		req := httptest.NewRequest(http.MethodPost, "https://example.com/otv/report", nil)
+		rec := httptest.NewRecorder()
+		tok, claims, source, _, err := eng.ProcessFingerReport(rec, req, "", fingerprint.Features{"gl": "aaaaaaaaaaaaaaaa"})
+		if err != nil || len(st.markedRecovered) != 1 || source != SourceFresh || claims.DeviceID == st.recoverResult.ID {
+			t.Fatalf("%v: expected a fresh device, got source=%s err=%v", cause, source, err)
+		}
+		if cookies := rec.Result().Cookies(); len(cookies) != 1 || cookies[0].Value != tok || tok == "" {
+			t.Fatalf("%v: wrong credential issued", cause)
+		}
+		if len(events) != 1 || events[0].Finger == nil || events[0].Finger.Probation || events[0].Finger.DeviceDigest != eng.deviceIdentifier(claims.DeviceID).Digest {
+			t.Fatalf("%v: unexpected telemetry: %+v", cause, events)
+		}
+	}
+}
+
 func TestRecordFingerprintAndReportSignal(t *testing.T) {
 	now := time.Unix(1700000000, 0).UTC()
 	st := &stubStore{churnResult: 3}
@@ -476,7 +517,16 @@ func TestRecordFingerprintAndReportSignal(t *testing.T) {
 	}
 
 	req := httptest.NewRequest(http.MethodPost, "http://example.com/otv/report", nil)
-	churn, err := eng.RecordFingerprint(context.Background(), req, NewDeviceID(), fingerprint.Features{"gl": "aaaaaaaaaaaaaaaa"})
+	id := NewDeviceID()
+	feats := fingerprint.Features{"gl": "aaaaaaaaaaaaaaaa"}
+	if _, err := eng.RecordFingerprint(t.Context(), req, id, feats); err == nil || st.storedFPs != 0 {
+		t.Fatal("a device ID without a credential must not update the baseline")
+	}
+	if _, err := eng.RecordFingerprintClaims(t.Context(), req, DeviceTokenClaims{DeviceID: id}, SourceCookie, feats); err == nil || st.storedFPs != 0 {
+		t.Fatal("incomplete claims must not update the baseline")
+	}
+	req.AddCookie(&http.Cookie{Name: DefaultDeviceCookieName, Value: SealDeviceToken("secret", req.Host, id, now.Add(DefaultDeviceLifetime))})
+	churn, err := eng.RecordFingerprint(t.Context(), req, id, feats)
 	if err != nil || churn != 3 {
 		t.Fatalf("RecordFingerprint got churn=%d err=%v", churn, err)
 	}
@@ -668,11 +718,12 @@ func TestCustomFingerprintProfileAndParse(t *testing.T) {
 		t.Fatalf("expected gl and x1 parsed by custom profile, got %v", feats)
 	}
 
-	if _, err := eng.RecordFingerprint(context.Background(), req, NewDeviceID(), feats); err != nil {
+	if _, _, _, _, err := eng.ProcessFingerReport(httptest.NewRecorder(), req, "", feats); err != nil {
 		t.Fatal(err)
 	}
-	if st.lastStoreMatcher != customProfile {
-		t.Fatal("expected Engine to pass configured FingerprintProfile as matcher to StoreFingerprint")
+	gotProf, ok := st.lastStoreMatcher.(*fingerprint.Profile)
+	if !ok || gotProf == nil || gotProf.Weights["x1"] != 3 {
+		t.Fatalf("expected Engine to pass cloned custom FingerprintProfile as matcher to StoreFingerprint, got %T (%+v)", st.lastStoreMatcher, st.lastStoreMatcher)
 	}
 }
 

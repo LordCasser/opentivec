@@ -13,7 +13,7 @@ Instead of relying solely on IP addresses (which break under NAT/CGNAT and are t
 - **Busy-Egress & Shared-Network Protection**: Automatically detects shared networks (CGNAT, RFC1918, configured CIDRs, and busy egress IPs hosting multiple established devices). Protects established benign devices behind shared NAT while still constraining new/unverified identities.
 - **Co-Occurrence Ban Spreading**: Links co-occurring identifiers (e.g., device ↔ account, device ↔ non-shared IP) so banning an entity automatically covers its associated identifiers, with automatic half-TTL scaling for IPs paired with stronger identifiers.
 - **Multi-Layer Anti-Fingerprint & Behavioral Risk Signals**: Advisory detection across browser, HTTP, TLS, and timing layers—`canvas_noise`, `env_mismatch`, `worker_mismatch` (Web Worker cross-thread drift), `proto_tamper` (non-native API hooks), `webdriver` (`navigator.webdriver`), `chrome_inconsistent` (desktop Chrome UA without `window.chrome`), `gpu_os_mismatch` (WebGL renderer vs. OS contradiction), `header_mismatch` (UA vs. Client Hints/headers), `tls_mismatch` (UA vs. JA4 TLS fingerprint), `bot_cadence` (fixed-period robotic polling), and 24h `fingerprint_churn`—never auto-banning on its own.
-- **Privacy by Design**: Raw fingerprints and identifiers never hit storage. The browser hashes each feature to 8 hex chars, and the server re-hashes features with tenant/site scope and stores truncated HMAC-SHA256 identity digests.
+- **Training data** uses scoped fingerprint hashes and digested identifiers. Keep free-form reasons and custom identifiers free of personal data. The operational store separately retains the device IDs needed for recovery.
 
 ## Installation
 
@@ -93,6 +93,8 @@ rdb := redis.NewClient(&redis.Options{Addr: "127.0.0.1:6379"})
 store := redisstore.New(rdb)
 ```
 
+The Redis module requires Go 1.26. Credential registration and twin detection use a single-key Lua script. Allow `EVALSHA` and `EVAL` for the application's Redis account. New per-credential records use `dev:probation:` keys. Old device-only `dev:rec:` records expire under their existing TTL and do not carry over. Upgrade the engine and store together.
+
 ## Architecture & Security Model
 
 ### Identifier Hierarchy & Ban Lifecycle
@@ -114,8 +116,14 @@ store := redisstore.New(rdb)
 
 - **Same-machine match**: weighted similarity `>= 0.82`, at least `3` matching weight-3 features, and at least `10` common features.
 - **Network recovery scope**: `/24` IPv4 (or `/48` IPv6) fingerprint recovery only serves **banned** devices and requires a unique candidate within the 7-day window.
-- **Host-page isolation**: `web/collector.js` wraps every probe and callback in `try/catch`, never mutates host globals or prototypes, and never inserts visible DOM nodes.
+- **Host-page isolation**: `collect/web/collector.js` wraps every probe and callback in `try/catch`, never mutates host globals or prototypes, and never inserts visible DOM nodes.
 - **Multi-layer advisory signals**: Combines client-side deep probes (`canvas_noise`, `env_mismatch`, `worker_mismatch`, `proto_tamper`, `webdriver`, `chrome_inconsistent`, `gpu_os_mismatch`) with server-side cross-layer checks (`header_mismatch`, `tls_mismatch`, `bot_cadence`, `fingerprint_churn`). Signals surface on `Decision.Signals` and `SignalHandler` without triggering automatic bans.
+
+### Credential recovery
+
+Use `Engine.ProcessFingerReport` to issue or restore a credential and record the observation in one operation. `RecordFingerprint` requires a matching signed cookie on the incoming request. For separate steps use `EnsureDeviceClaims` and pass its claims and source to `RecordFingerprintClaims`. Custom stores must accept the credential digest and both issue and expiry times in `MarkRecovered`.
+
+An uncontested recovery can update the confirmed fingerprint after seven days. A confirmed conflict stays isolated until the signed credential expires. If registration fails or all 16 credential slots for that device are occupied, the client receives a fresh identity. The engine emits a recovery event only after the store accepts registration.
 
 ## Extensibility
 
@@ -186,41 +194,56 @@ Built on top of the vector representation, `TypeClassifier` categorizes visitors
 | `scanner` | Automated vulnerability scanner or aggressive reconnaissance traffic |
 | `anti_detect` | Fingerprint-spoofing or anti-detect browser exhibiting cross-layer contradictions (e.g., `proto_tamper`, `worker_mismatch`, `gpu_os_mismatch`, `canvas_noise`) |
 
-## Adaptive Online Learning
+## Collection, Read-Only Inference, Offline Training & Online Continuous Learning
 
-The optional `adaptive` subpackage (`github.com/yaklang/opentivec/adaptive`) provides pure-Go, zero-dependency online machine learning that attaches to `opentivec.Config` in one line:
+OpenTIVec cleanly separates online recognition from model training while supporting both **offline batch training** (`train`, `cmd/otv-train`) and **online continuous learning** (`adaptive`) over a single shared training core:
 
-- **`FeatureTracker`**: Unsupervised online weighting combining per-feature stability (EMA match rate across consecutive observations of the same device) with distinctiveness (normalized Shannon entropy over a bounded frequency sketch), automatically down-weighting homogeneous fleet features (e.g., identical corporate GPU/platform images) while blending smoothly from prior profile weights.
-- **`EntityMatcher`**: Online L2-regularized Logistic Regression pairwise classifier implementing `fingerprint.Matcher`. Falls back to the base `fingerprint.Profile` until cold-start thresholds are met, and always enforces hard safety floors (`common >= MinCommon` and `stableEqual > 0`).
-- **`RiskScorer`**: Advisory, upward-only online Logistic Regression risk classifier over 8 normalized entity signals (churn, canvas noise, env mismatch, missing features, linked accounts/IPs, busy-IP new identity, prior bans), with accelerated false-positive correction on `OnLift`.
-- **`Model`**: Unified facade with bounded per-device caching, one-line `Attach(&cfg)` hook chaining (preserving existing callbacks), and JSON snapshot persistence (`MarshalJSON` / `UnmarshalJSON`).
+- **`collect` & `collect/web`**: Pure-data request observation (`ObserveRequest`) and browser report parsing (`ParseReport`) decoupled from `Engine` and `Store`, enabling `vec.Extract64` and `vec.Extract128` to run offline without `*http.Request`.
+- **`telemetry`**: Privacy-preserving JSONL event contract (`finger`, `recover`, `twin_split`, `decision`, `ban`, `lift`) with self-describing probation metadata (`FingerEvent.Probation`), deterministic replay keys (`EventKey`), fan-out (`MultiSink`), and a non-blocking two-lane `ChannelSink` that prioritizes feedback over observations and tracks `[Start, End]` drop intervals.
+- **`infer` & `Engine` Atomic Model Lifecycle**: Immutable, lock-free model runtimes (`Matcher`, `RiskScorer`, `Classifier`) with canonical parameter `Digest()`, strict feature-space checks (`pair6.v1`, `risk13.v1`, `evec128.v1`), and single-operation snapshot consistency on `Engine` (`Models`, `UpdateMatcher`, `UpdateRiskScorer`, `UpdateClassifier`, and digest-blocklisted `RollbackModels` with frozen base-profile checks via `infer.SameBaseProfile`).
+- **`train` & `cmd/otv-train`**: Arrival-order-invariant and replay-deduplicated dataset builders (`BuildDataset`, `BuildRiskDataset`), feature stability/entropy calibration with per-device anti-poisoning caps, conservative ban/lift risk labeling, prior-anchored Softmax classifier training, entity-disjoint holdout splits (`SplitDatasetByEntity`, `SplitRiskDatasetByEntity`), and baseline/incumbent admission gates.
+- **`adaptive` (Online Continuous Learning)** runs rolling-window training via `adaptive.Attach` in process or `adaptive.New` over external streams. The default recovery window is 7 days, the risk trigger window is 5 minutes and clean decisions mature after 24 hours. With complete evidence, continuous training and `SaveCheckpoint` / `LoadCheckpoint` recovery use the same samples as offline replay. When evidence is lost, ambiguous triggers and affected entity groups are excluded before the holdout split.
 
-```go
-import (
-	"github.com/yaklang/opentivec"
-	"github.com/yaklang/opentivec/adaptive"
-)
+Rolling training uses **checkpoint v2**. It stores tenant-scoped loss evidence, active namespace history and the reservoir state. For v1 installations, start a new learner from the serving artifacts and replay retained telemetry. A v1 checkpoint lacks the tenant attribution required for safe recovery. With v2, changing `MaxDecisionEvents` reassigns samples by event time when the bucket layout changes.
 
-model := adaptive.NewModel(nil)
-cfg := opentivec.Config{
-	Secret: secret,
-	Store:  store,
-}
-model.Attach(&cfg) // wires FingerprintMatcher and chains OnFingerprint/OnTwinSplit/OnBan/OnLift
+The browser SDK now lives in `github.com/yaklang/opentivec/collect/web`. The HTTP paths remain `/otv/collector.js` and `/otv/report`. Replace the old mutable `adaptive` model callbacks with `adaptive.Attach` for in-process learning or a telemetry sink for external training.
 
-engine, _ := opentivec.NewEngine(cfg)
+**Restrict incoming hosts at the gateway.** Accept only configured hosts and ports before requests reach OpenTIVec. When `Config.TenantResolver` is unset or returns an empty string, the learner uses the lowercased HTTP `Host` as the owner, including any explicit port. Site-scoped bans also use the host, even for known tenants. Resolve tenant IDs from trusted routing or account data.
+
+Risk training tracks up to 65,536 active owner and ban-scope namespaces per learner. Unrestricted host values can exhaust these slots and prevent new tenants from contributing training data. Loss budgets are independent per namespace, so memory usage grows with active tenant count. Monitor `Stats().UntrackedRiskEvents` for saturation.
+
+A model with both its cold prior and current incumbent blocked pauses training with `no_unblocked_anchor`. Serving and training of the other model continue independently.
+
+### Four Supported Deployment Modes
+
+| Mode | Configuration | Behavior |
+|---|---|---|
+| **Cold Start** | `NewEngine(cfg)` without model files or `adaptive` | Heuristic profile thresholds + default upward-only risk/prior rules |
+| **Offline Only** | Load `infer` JSON artifacts produced by `otv-train` | Zero runtime learning overhead; periodic hot-swap via `UpdateMatcher` / `UpdateRiskScorer` / `UpdateClassifier` |
+| **Online Continuous** | `adaptive.Attach(engine, cfg)` from cold start | Live rolling-window `Matcher` and `RiskScorer` evolution gated on entity-disjoint holdouts |
+| **Hybrid (Baseline + Online)** | Load offline `infer` baselines + `adaptive.Attach(engine, cfg)` | Offline training provides global baseline anchors; online learning adapts continuously to live environment drift |
+
+```bash
+# Train read-only model artifacts offline from JSONL logs / labeled datasets
+go run ./cmd/otv-train matcher    --events events.jsonl     --out matcher.json
+go run ./cmd/otv-train risk       --events events.jsonl     --out risk.json
+go run ./cmd/otv-train classifier --data   labeled.jsonl    --out classifier.json
 ```
+
+The matcher and risk commands reserve 25% of entities by deterministic hashing, using the same default split and per-entity contribution limits as online training. If the holdout lacks sufficient evidence or the candidate fails evaluation, the saved artifact uses calibrated matching rules or the risk prior. Inspect `learned`, `gate_reason` and the validation counts in the command output. Classifier records require a label and either a request observation or exactly 128 vector values.
 
 ## Testing
 
 ```bash
-# Go unit tests
-go test ./...
+# Go unit & race tests
+go test -race ./...
+(cd store/redis && go test -race ./...)
 
 # Browser collector Node unit tests (zero npm dependencies)
-node --test web/collector_test.mjs
+node --test collect/web/collector_test.mjs
 
-# Real Chromium E2E tests (requires Playwright + running test server)
+# Start the test server in a separate terminal, then run the Chromium tests with Playwright.
+(cd examples/e2e-server && OTV_BUSY_DEVICE_AGE=1s go run .)
 OTV_BASE_URL=http://127.0.0.1:18080 node e2e/browser_test.mjs
 ```
 

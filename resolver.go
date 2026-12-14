@@ -8,6 +8,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/yaklang/opentivec/collect"
 )
 
 // AnchorKind describes how an entity identity was anchored during resolution.
@@ -43,17 +45,16 @@ type ClientProfile struct {
 // and optional transport-layer fingerprints (JA4, HTTP/2 fingerprint).
 func ExtractClientProfile(r *http.Request, ja4, h2fp string) ClientProfile {
 	var p ClientProfile
-	p.JA4Stable = NormalizeJA4Stable(ja4)
+	p.JA4Stable = collect.NormalizeJA4Stable(ja4)
 	p.H2Fingerprint = strings.TrimSpace(h2fp)
 	if r == nil {
 		return p
 	}
 
-	ua := strings.TrimSpace(r.Header.Get("User-Agent"))
-	if ua != "" {
-		uaLower := strings.ToLower(ua)
-		p.BrowserFamily, p.BrowserMajor = parseBrowserFamilyVersion(uaLower)
-		p.OSFamily, p.OSMajor, p.Mobile = parseOSFamily(uaLower)
+	if ua := strings.TrimSpace(r.Header.Get("User-Agent")); ua != "" {
+		traits := collect.ParseUA(ua)
+		p.BrowserFamily, p.BrowserMajor = traits.BrowserFamily, traits.BrowserMajor
+		p.OSFamily, p.OSMajor, p.Mobile = traits.OSFamily, traits.OSMajor, traits.Mobile
 	}
 
 	if plat := strings.TrimSpace(r.Header.Get("Sec-CH-UA-Platform")); plat != "" {
@@ -86,19 +87,7 @@ func ExtractClientProfile(r *http.Request, ja4, h2fp string) ClientProfile {
 // JA4c (extension hash) is intentionally dropped because modern Chromium/BoringSSL permutes
 // TLS extensions and varies session-resumption extensions across connections of the same browser.
 func NormalizeJA4Stable(ja4 string) string {
-	ja4 = strings.ToLower(strings.TrimSpace(ja4))
-	if ja4 == "" {
-		return ""
-	}
-	parts := strings.Split(ja4, "_")
-	if len(parts) < 2 {
-		return ja4
-	}
-	a := parts[0]
-	if len(a) >= 10 {
-		a = a[:8] + "**" + a[10:]
-	}
-	return a + "_" + parts[1]
+	return collect.NormalizeJA4Stable(ja4)
 }
 
 // Specificity returns the number of populated stable signal dimensions in p.
@@ -536,128 +525,6 @@ func (er *EntityResolver) evictExpiredStrongLocked(now time.Time) {
 func shortSoftID(owner, ip, stableKey string, seq uint64) string {
 	sum := sha256.Sum256([]byte(owner + "\x00" + ip + "\x00" + stableKey + "\x00" + strconv.FormatUint(seq, 10)))
 	return hex.EncodeToString(sum[:8])
-}
-
-func parseBrowserFamilyVersion(uaLower string) (string, int) {
-	// Check explicit non-browser tools / bots first so they never alias as generic browsers.
-	switch {
-	case strings.Contains(uaLower, "windowspowershell/"):
-		v, _ := extractMajorVersion(uaLower, "windowspowershell/")
-		return "windowspowershell", v
-	case strings.Contains(uaLower, "powershell/"):
-		v, _ := extractMajorVersion(uaLower, "powershell/")
-		return "powershell", v
-	case strings.Contains(uaLower, "curl/"):
-		v, _ := extractMajorVersion(uaLower, "curl/")
-		return "curl", v
-	case strings.Contains(uaLower, "python-requests/"):
-		v, _ := extractMajorVersion(uaLower, "python-requests/")
-		return "python-requests", v
-	case strings.Contains(uaLower, "python-urllib"):
-		return "python-urllib", 0
-	case strings.Contains(uaLower, "go-http-client/"):
-		v, _ := extractMajorVersion(uaLower, "go-http-client/")
-		return "go-http", v
-	case strings.Contains(uaLower, "okhttp/"):
-		v, _ := extractMajorVersion(uaLower, "okhttp/")
-		return "okhttp", v
-	case strings.Contains(uaLower, "axios/"):
-		v, _ := extractMajorVersion(uaLower, "axios/")
-		return "axios", v
-	case strings.Contains(uaLower, "baiduspider"):
-		return "baiduspider", 0
-	case strings.Contains(uaLower, "googlebot") || strings.Contains(uaLower, "googleother"):
-		return "googlebot", 0
-	case strings.Contains(uaLower, "bingbot"):
-		return "bingbot", 0
-	case strings.Contains(uaLower, "headlesschrome/"):
-		v, _ := extractMajorVersion(uaLower, "headlesschrome/")
-		return "headlesschrome", v
-	case strings.Contains(uaLower, "edg/") || strings.Contains(uaLower, "edga/") || strings.Contains(uaLower, "edgios/"):
-		for _, m := range []string{"edg/", "edga/", "edgios/"} {
-			if v, ok := extractMajorVersion(uaLower, m); ok {
-				return "edge", v
-			}
-		}
-		return "edge", 0
-	case strings.Contains(uaLower, "opr/"):
-		v, _ := extractMajorVersion(uaLower, "opr/")
-		return "opera", v
-	case strings.Contains(uaLower, "micromessenger/"):
-		v, _ := extractMajorVersion(uaLower, "micromessenger/")
-		return "wechat", v
-	case strings.Contains(uaLower, "firefox/"):
-		v, _ := extractMajorVersion(uaLower, "firefox/")
-		return "firefox", v
-	case strings.Contains(uaLower, "crios/"):
-		v, _ := extractMajorVersion(uaLower, "crios/")
-		return "chrome", v
-	case strings.Contains(uaLower, "chrome/"):
-		v, _ := extractMajorVersion(uaLower, "chrome/")
-		return "chrome", v
-	case strings.Contains(uaLower, "safari/"):
-		v, _ := extractMajorVersion(uaLower, "version/")
-		return "safari", v
-	}
-	// Fallback: extract a normalized leading product token (e.g. "mybot/1.2" -> "mybot", 1)
-	// so distinct custom clients/probes never collapse into an empty family.
-	if tok := leadingProductToken(uaLower); tok != "" && tok != "mozilla" {
-		v, _ := extractMajorVersion(uaLower, tok+"/")
-		return tok, v
-	}
-	return "", 0
-}
-
-func leadingProductToken(uaLower string) string {
-	end := 0
-	for end < len(uaLower) {
-		c := uaLower[end]
-		if (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-' || c == '_' {
-			end++
-		} else {
-			break
-		}
-	}
-	if end < 2 || end > 32 {
-		return ""
-	}
-	return uaLower[:end]
-}
-
-func parseOSFamily(uaLower string) (family, major string, mobile int8) {
-	switch {
-	case strings.Contains(uaLower, "android"):
-		if v, ok := extractMajorVersion(uaLower, "android "); ok && v > 0 {
-			return "android", strconv.Itoa(v), 2
-		}
-		return "android", "", 2
-	case strings.Contains(uaLower, "iphone") || strings.Contains(uaLower, "ipad") || strings.Contains(uaLower, "cpu os "):
-		m := int8(2)
-		if strings.Contains(uaLower, "ipad") {
-			m = 2
-		}
-		if v, ok := extractMajorVersion(uaLower, "iphone os "); ok && v > 0 {
-			return "ios", strconv.Itoa(v), m
-		}
-		if v, ok := extractMajorVersion(uaLower, "cpu os "); ok && v > 0 {
-			return "ios", strconv.Itoa(v), m
-		}
-		return "ios", "", m
-	case strings.Contains(uaLower, "windows nt "):
-		if v, ok := extractMajorVersion(uaLower, "windows nt "); ok && v > 0 {
-			return "windows", strconv.Itoa(v), 1
-		}
-		return "windows", "", 1
-	case strings.Contains(uaLower, "windows"):
-		return "windows", "", 1
-	case strings.Contains(uaLower, "mac os x") || strings.Contains(uaLower, "macintosh"):
-		return "macos", "", 1
-	case strings.Contains(uaLower, "cros "):
-		return "chromeos", "", 1
-	case strings.Contains(uaLower, "linux") || strings.Contains(uaLower, "x11"):
-		return "linux", "", 1
-	}
-	return "", "", 0
 }
 
 func normalizeCHPlatform(raw string) string {

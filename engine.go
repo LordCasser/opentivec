@@ -386,8 +386,7 @@ func (e *Engine) assessRequestTrust(ctx context.Context, host, tenant, subject, 
 	}
 	// Check 7-day ban history on strong identifiers (fail-closed on recent ban history).
 	if subject != "" {
-		subID := Identifier{Kind: KindSubject, Digest: IdentityDigest(e.secret, KindSubject, Owner(host, tenant)+"\x00"+subject)}
-		if flagged, err := e.store.Flagged(ctx, host, tenant, subID, now); err == nil && flagged {
+		if flagged, err := e.store.Flagged(ctx, host, tenant, e.subjectIdentifier(subject), now); err == nil && flagged {
 			in.Flagged = true
 			return AssessTrust(in, e.trustCfg)
 		}
@@ -713,8 +712,7 @@ func (e *Engine) buildIdentifiers(r *http.Request, subject, deviceID, sessionID,
 		ids = append(ids, id)
 	}
 	if subject != "" {
-		d := IdentityDigest(e.secret, KindSubject, subject)
-		add(Identifier{Kind: KindSubject, Digest: d, Label: d[:8]})
+		add(e.subjectIdentifier(subject))
 	}
 	if deviceID != "" {
 		d := IdentityDigest(e.secret, KindDevice, deviceID)
@@ -789,6 +787,11 @@ func (e *Engine) splitTwin(w http.ResponseWriter, r *http.Request, oldDeviceID s
 	return e.issueDevice(w, r, nextID, "", now), nextID
 }
 
+// The store scopes subject history and links by owner separately.
+func (e *Engine) subjectIdentifier(subject string) Identifier {
+	return Identifier{Kind: KindSubject, Digest: IdentityDigest(e.secret, KindSubject, subject)}
+}
+
 func (e *Engine) deviceIdentifier(deviceID string) Identifier {
 	d := IdentityDigest(e.secret, KindDevice, deviceID)
 	return Identifier{Kind: KindDevice, Digest: d, Label: d[:8]}
@@ -831,8 +834,7 @@ func (e *Engine) recoverDevice(ctx context.Context, r *http.Request, owner strin
 	}
 	var accountDevices []string
 	if subject := e.subject(r); subject != "" {
-		subjID := Identifier{Kind: KindSubject, Digest: IdentityDigest(e.secret, KindSubject, subject)}
-		if linked, err := e.store.Linked(ctx, owner, []Identifier{subjID}, e.spreadPolicy.Edges, now); err == nil {
+		if linked, err := e.store.Linked(ctx, owner, []Identifier{e.subjectIdentifier(subject)}, e.spreadPolicy.Edges, now); err == nil {
 			for _, id := range linked {
 				if id.Kind == KindDevice {
 					accountDevices = append(accountDevices, id.Digest)

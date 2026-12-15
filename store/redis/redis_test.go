@@ -6,6 +6,8 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -191,6 +193,45 @@ func TestEscalationCapsAndGraceKey(t *testing.T) {
 	hits, _, _ = s.LookupBans(ctx, "a.com", "", []opentivec.Identifier{dev}, t4)
 	if len(hits) != 1 || hits[0].Left != 10*time.Minute {
 		t.Fatalf("expected reset to 10m, got %+v", hits)
+	}
+}
+
+func TestSubjectTrustHistory(t *testing.T) {
+	const secret = "subject-history-test"
+	store, mr := newTestStore(t)
+	now := time.Unix(1_800_000_000, 0)
+	e, err := opentivec.NewEngine(opentivec.Config{
+		Secret: secret, Store: store, Now: func() time.Time { return now },
+		SubjectResolver: func(*http.Request) string { return "alice" },
+		TenantResolver:  func(*http.Request) string { return "north" },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	req := httptest.NewRequest(http.MethodGet, "https://app.example.com/", nil)
+	req.RemoteAddr = ""
+	if id, err := e.BanVisitor(t.Context(), req, "test", "test", time.Minute); err != nil || id == "" {
+		t.Fatalf("BanVisitor: id=%q err=%v", id, err)
+	}
+	subject := opentivec.Identifier{Kind: opentivec.KindSubject, Digest: opentivec.IdentityDigest(secret, opentivec.KindSubject, "alice")}
+	if !mr.Exists(store.HistoryKey(opentivec.TenantScope("north"), subject)) {
+		t.Fatal("ban must use the existing tenant-scoped subject history key")
+	}
+	for _, tc := range []struct {
+		advance time.Duration
+		level   opentivec.TrustLevel
+		reason  string
+	}{
+		{time.Minute, opentivec.TrustNone, "recent_ban_history"},
+		{7*24*time.Hour - time.Minute - time.Second, opentivec.TrustNone, "recent_ban_history"},
+		{time.Second, opentivec.TrustMedium, ""},
+	} {
+		now = now.Add(tc.advance)
+		mr.FastForward(tc.advance)
+		d, err := e.Evaluate(httptest.NewRecorder(), req)
+		if err != nil || !d.Allowed || len(d.Hits) != 0 || d.Trust.Level != tc.level || d.Trust.VetoReason != tc.reason {
+			t.Errorf("after advancing %s: allowed=%t hits=%d trust=%+v err=%v", tc.advance, d.Allowed, len(d.Hits), d.Trust, err)
+		}
 	}
 }
 

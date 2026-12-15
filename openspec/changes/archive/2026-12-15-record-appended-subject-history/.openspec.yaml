@@ -1,0 +1,5 @@
+schema: spec-driven
+created: 2026-12-15
+goal: Record an owner-scoped history entry the first time a subject joins an
+  active ban through PutBan, while preserving the existing ban level and expiry
+  rules.
